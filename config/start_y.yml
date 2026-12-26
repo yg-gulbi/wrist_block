@@ -1,0 +1,5 @@
+# M0609 with active GripperDA_v1. Base mm, inclusive Xmin Xmax Ymin Ymax Zmin.
+tcp_workspace_mm: [0, 580, -300, 300, 20]
+# STEP 0 starts only at manual home [0, 0, 90, 0, 90, 0] deg.
+# Absolute J1..J6 degrees. Look along base +Y, optical up along base +Z.
+target_deg: [-18.3, 4.2, 84.9, 90.3, 108.3, 0.9]

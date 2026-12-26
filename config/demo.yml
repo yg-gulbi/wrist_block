@@ -1,0 +1,31 @@
+%YAML:1.0
+---
+# Synthetic only. REP-103 base, optical x right / y down / z forward.
+T_base_depth: !!opencv-matrix
+   rows: 4
+   cols: 4
+   dt: d
+   data: [0.,0.,1.,0.494, -1.,0.,0.,0.016, 0.,-1.,0.,0.480, 0.,0.,0.,1.]
+face: !!opencv-matrix
+   rows: 3
+   cols: 1
+   dt: d
+   data: [0.700,0.,0.400]
+normal: !!opencv-matrix
+   rows: 3
+   cols: 1
+   dt: d
+   data: [1.,0.,0.]
+# Ball centre relative to the resting pad, along normal, left and up.
+observation:
+   near_m: 0.10
+   far_m: 1.80
+   half_width_m: 0.50
+   min_height_m: -0.35
+   max_height_m: 0.75
+# Simulation only. The pad centre stays on the fixed contact plane.
+workspace:
+   max_travel_m: 0.110
+   max_speed_mps: 0.45
+   max_accel_mps2: 3.0
+   reserve_s: 0.055

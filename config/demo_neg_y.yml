@@ -1,0 +1,40 @@
+%YAML:1.0
+---
+# Synthetic only. REP-103 base, optical x right / y down / z forward.
+thrower_side: "-Y"
+object:
+   radius_m: 0.040
+   drag_per_s: 0.0
+T_base_depth: !!opencv-matrix
+   rows: 4
+   cols: 4
+   dt: d
+   data: [-1.,0.,0.,0.016, 0.,0.,-1.,-0.494, 0.,-1.,0.,0.480, 0.,0.,0.,1.]
+face: !!opencv-matrix
+   rows: 3
+   cols: 1
+   dt: d
+   data: [0.,-0.700,0.400]
+normal: !!opencv-matrix
+   rows: 3
+   cols: 1
+   dt: d
+   data: [0.,-1.,0.]
+# Ball centre relative to the resting pad, along normal, left and up.
+observation:
+   near_m: 0.10
+   far_m: 1.80
+   half_width_m: 0.50
+   min_height_m: -0.35
+   max_height_m: 0.75
+# Artificial test fixture only. Do not copy these dimensions into a live pose.
+tcp_workspace:
+   x_min_m: -0.375
+   x_max_m: 0.375
+   y_min_m: -0.750
+   y_max_m: 0.750
+   z_min_m: 0.020
+workspace:
+   max_speed_mps: 0.45
+   max_accel_mps2: 3.0
+   reserve_s: 0.055

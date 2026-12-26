@@ -1,0 +1,262 @@
+"""Observe a stationary wrist camera and log measurements without saving images."""
+
+from collections import Counter, deque
+import csv
+import json
+from time import monotonic, perf_counter
+
+import cv2
+import numpy as np
+
+from rgb_input import Inputs
+from rgb_flight import FlightPredictor, MAX_AGE_MS, TIMING_FIELDS
+from rgb_motion import MOTION_FIELDS, MotionPreview, motion_values
+from rgb_track import AppleTracker, center, diameter
+from rgb_view import draw
+
+
+WINDOW = "Wrist RGB | Apple tracking"
+MEASUREMENT_FIELDS = ("stamp_s count state x_m y_m z_m processing_ms person_count person_x person_y "
+          "person_w person_h at_hand ball_u ball_v ball_radius_px roi_x roi_y roi_w roi_h "
+          "track_id source score wrist_count in_view age_ms dropped raw_apple_count "
+          "red_apple_count predicted_u predicted_v pose_checked roi_count zoom_count "
+          "detector selection prediction_status samples stable ballistic inside_tcp "
+          "target_x_m target_y_m target_z_m remaining_ms contact_s rms_m uncertainty_m "
+          "vx_mps vy_mps vz_mps az_mps2").split()
+FIELDS = MEASUREMENT_FIELDS + list(TIMING_FIELDS + MOTION_FIELDS)
+SELECTION = {"captured": "Apple selected. Hold it still for confirmation.",
+             "no_red": "No red apple at that point. Click its red centre.",
+             "no_wrist": "Keep the apple by a visible wrist and click again."}
+
+
+def xywh(box):
+    if box is None:
+        return (None,) * 4
+    x, y, right, bottom = box[:4]
+    return x, y, right - x, bottom - y
+
+
+def measurement_row(stamp_ns, result, processing, age, dropped):
+    state, people = result["state"], result["people"]
+    apple = None if state in ("track_lost", "coasting") else result["apple"]
+    xyz = result["xyz"] if apple is not None else None
+    predicted = result["predicted"]
+    in_view = int(result["in_view"]) if xyz is not None else None
+    ball = (*center(apple), diameter(apple) / 2) if apple is not None else (None,) * 3
+    sec, ns = divmod(stamp_ns, 1_000_000_000)
+    fit = result["prediction"]
+    return (f"{sec}.{ns:09d}", int(apple is not None), state, *(xyz if xyz is not None else (None,) * 3),
+            round(processing, 3), len(people), *xywh(people[0] if len(people) == 1 else None),
+            int(result["at_hand"]) if apple is not None else None, *ball, *xywh(result["roi"]),
+            result["track_id"], result["source"] if apple is not None else None,
+            apple[4] if apple is not None else None, len(result["wrists"]), in_view,
+            round(age, 3), dropped, result.get("raw_apple_count"), result.get("red_apple_count"),
+            *(predicted if predicted is not None else (None, None)), int(result.get("pose_checked", True)),
+            len(result.get("rois", [])), result.get("zoom_count", 0),
+            result.get("detector"), result.get("selection"), fit["status"], fit["samples"],
+            fit["stable"], int(fit["ballistic"]),
+            int(fit["inside_tcp"]) if fit["inside_tcp"] is not None else None,
+            *(fit["target"] or [None]*3), fit["remaining_ms"], fit["contact_s"],
+            fit["rms_m"], fit["uncertainty_m"], *(fit["velocity"] or [None]*3), fit["az_mps2"])
+
+
+def decision(stamp_ns, result, processing, age, dropped):
+    return (*measurement_row(stamp_ns, result, processing, age, dropped),
+            *(result["prediction"][key] for key in TIMING_FIELDS),
+            *motion_values(result["motion"]).values())
+
+
+def report_motion(motion, elapsed, track_id):
+    step = {"held": "7-1", "flight": "7-2", "idle": "7"}[motion["phase"]]
+    tcp = np.round(1000*np.asarray(motion["tcp"]), 1)
+    timing = ""
+    if motion["required_ms"] is not None:
+        timing = f" | need {motion['required_ms']:.1f} ms, left {motion['time_left_ms']:.1f} ms"
+    print(f"STEP {step} | SIM {motion['status']} | {elapsed:.3f}s ID {track_id} "
+          f"| virtual TCP {tcp} mm{timing}", flush=True)
+
+
+def report_timing(fit, elapsed, track_id):
+    label = {"pending": "PRELIM", "within_time": "TIME OK", "too_late": "TOO LATE",
+             "outside_tcp": "OUTSIDE TCP", "expired": "EXPIRED"}.get(fit["reach_status"])
+    if not label:
+        return
+    detail = ""
+    if fit["required_ms"] is not None:
+        detail = (f" | apple {fit['speed_mps']:.2f} m/s | need {1000*fit['move_m']:.1f} mm"
+                  f" in {fit['required_ms']:.1f} ms incl. reserve | available "
+                  f"{1000*fit['reachable_m']:.1f} mm in {fit['time_left_ms']:.1f} ms")
+    print(f"STEP 6 | {label} (SIM) from start | {elapsed:.3f}s ID {track_id}{detail} | VIEW ONLY", flush=True)
+
+
+def percentiles(values):
+    if not values:
+        return {"p50": None, "p95": None}
+    p50, p95 = np.percentile(values, (50, 95))
+    return {"p50": round(float(p50), 3), "p95": round(float(p95), 3)}
+
+
+def observe(models, measured, out, headless=False, seconds=None):
+    """Run with an initialized rclpy context. Its owner handles shutdown."""
+    import rclpy
+    from rclpy.executors import ExternalShutdownException
+
+    data = out / "data"
+    data.mkdir(parents=True)
+    tracker = AppleTracker(models, measured)
+    predictor = FlightPredictor(measured)
+    preview = MotionPreview(measured)
+    statuses, reach_statuses, sim_statuses = Counter(), Counter(), Counter()
+    last_prediction = last_motion = None
+    states, processing, ages = Counter(), [], []
+    first = previous = inputs = None
+    elapsed = 0.
+    window_open = False
+    display_until = None
+    requests = deque(maxlen=1)
+    feedback, feedback_until = None, 0.
+
+    def mouse(event, x, y, flags, param):
+        # Only pass the latest request to the tracker, on the observation thread.
+        if event == cv2.EVENT_LBUTTONDOWN:
+            requests.append((x, y))
+        elif event == cv2.EVENT_RBUTTONDOWN:
+            requests.append(None)
+
+    def show(image, view, age, processing):
+        cv2.imshow(WINDOW, draw(image, view, age, processing))
+        key = cv2.waitKey(1) & 255
+        if key in (ord("r"), ord("R")):
+            requests.append(None)
+        return key not in (27, ord("q"), ord("Q"))
+
+    node = rclpy.create_node("wrist_rgb_observe", enable_rosout=False, start_parameter_services=False)
+    try:
+        print("STEP 1-3 | +Y ready. Show one red apple near your wrist and wait for HELD.", flush=True)
+        print("STEP 4-5 | SEPARATED -> FLIGHT -> virtual contact XYZ and time left, "
+              "or reason withheld. VIEW ONLY. Ctrl+C to stop.", flush=True)
+        limits = predictor.limits
+        print(f"STEP 6 | Simulation only, TCP {limits.max_speed_mps:g} m/s, "
+              f"{limits.max_accel_mps2:g} m/s^2, {1000*limits.reserve_s:g} ms reserve. "
+              "No strike or motion commands.", flush=True)
+        print(f"STEP 7 | SIM ONLY | 7-1 held X/Z up to {1000*preview.speed:g} mm/s, Y fixed. "
+              "7-2 move the virtual TCP to a confirmed contact if time permits. "
+              "The physical arm must stay stationary.", flush=True)
+        if not headless:
+            cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
+            window_open = True
+            cv2.resizeWindow(WINDOW, 960, 540)
+            cv2.setMouseCallback(WINDOW, mouse)
+            print("Hold still and left-click the apple centre if missed. "
+                  "Right-click or R to reset. Q or Esc to exit.", flush=True)
+        inputs = Inputs(node, measured["joint_reference"])
+        with (data / "decisions.csv").open("x", newline="", buffering=1) as file:
+            log = csv.writer(file)
+            log.writerow(FIELDS)
+            while rclpy.ok():
+                rclpy.spin_once(node, timeout_sec=.02)
+                frame = inputs.take()
+                if frame is None:
+                    # Expire the last displayed crossing even if the next RGB-D pair never arrives.
+                    # This is a redraw, not an exposure or an extra sample in the log.
+                    if display_until is not None:
+                        age_now = (node.get_clock().now().nanoseconds - stamp) * 1e-6
+                        if age_now >= display_until:
+                            display_until = None
+                            expired = dict(result, state="track_lost", prediction=dict(status="stale"),
+                                           motion=dict(result["motion"], status="stale", goal=None,
+                                                       required_ms=None, time_left_ms=None),
+                                           apple=None, xyz=None, in_view=None, at_hand=False)
+                            if not show(bgr, expired, age_now, ms):
+                                break
+                    continue
+                stamp, bgr, depth, k = frame
+                if first is None:
+                    first = stamp
+                seconds_since_first = (stamp - first) * 1e-9
+                if requests:
+                    point = requests.pop()
+                    if point is None:
+                        tracker.reset()
+                        feedback = None
+                        print("Tracking reset.", flush=True)
+                    else:
+                        tracker.select(*point)
+                start = perf_counter()
+                result = tracker.update(seconds_since_first, bgr, depth, k)
+                # Time is in the ROS exposure clock. Never fit display or arrival timestamps.
+                stamp_s = stamp / 1_000_000_000
+                age = (node.get_clock().now().nanoseconds - stamp) * 1e-6
+                fit = predictor.update(stamp_s, result, age)
+                age = round((node.get_clock().now().nanoseconds - stamp) * 1e-6, 3)
+                fit = predictor.finish(fit, stamp_s, age)
+                motion = preview.update(stamp_s, result, fit, age)
+                sim_statuses[motion["status"]] += 1
+                status = fit["status"]
+                statuses[status] += 1
+                reach_statuses[fit["reach_status"]] += 1
+                result = dict(result, prediction=fit, motion=motion)
+                if fit["ballistic"]:
+                    result["state"] = "flight"
+                ms = (perf_counter() - start) * 1000
+                log.writerow(decision(stamp, result, ms, age, inputs.dropped))
+                elapsed = seconds_since_first
+                processing.append(ms)
+                ages.append(age)
+                state = result["state"]
+                states[state] += 1
+                was_flying = previous == "flight"
+                if state != previous:
+                    print(f"{elapsed:.2f}s {state} {result['source']}", flush=True)
+                    previous = state
+                current = (status, fit["inside_tcp"], fit["ballistic"], fit["reach_status"])
+                if current != last_prediction and (fit["ballistic"] or was_flying):
+                    detail = ""
+                    if fit["target"] is not None:
+                        point = np.round(np.array(fit["target"])*1000, 1)
+                        detail = f" | virtual plane XYZ {point} mm | {fit['remaining_ms']:.0f} ms left"
+                    elif fit["inside_tcp"] is False:
+                        detail = " | projected outside TCP"
+                    if fit["uncertainty_m"] is not None:
+                        detail += f" | uncertainty {fit['uncertainty_m']*1000:.1f} mm"
+                    print(f"STEP 5 | {status}{detail} | VIEW ONLY", flush=True)
+                    report_timing(fit, elapsed, result["track_id"])
+                last_prediction = current
+                sim_key = (motion["status"], result["track_id"])
+                active = ("following", "holding", "intercepting", "arrived")
+                if sim_key != last_motion and (motion["status"] in (*active, "too_late", "cancelled")
+                                               or (last_motion and last_motion[0] in active)):
+                    report_motion(motion, elapsed, result["track_id"])
+                last_motion = sim_key
+                selection = result.get("selection")
+                if selection:
+                    print(f"{elapsed:.2f}s {selection} {SELECTION.get(selection, '')}", flush=True)
+                if not headless:
+                    now = monotonic()
+                    if selection in SELECTION:
+                        feedback, feedback_until = selection, now + 1.
+                    view = result
+                    if feedback and now < feedback_until:
+                        view = dict(result, selection=feedback)
+                    display_until = MAX_AGE_MS if motion["goal"] is not None else None
+                    if fit["required_ms"] is not None:
+                        display_until = min(MAX_AGE_MS, age+fit["time_left_ms"])
+                    if not show(bgr, view, age, ms):
+                        break
+                if seconds is not None and elapsed >= seconds:
+                    break
+    except (KeyboardInterrupt, ExternalShutdownException):
+        pass
+    finally:
+        node.destroy_node()
+        frames = len(ages)
+        summary = dict(frames=frames, states=states, prediction_statuses=statuses,
+                       reach_statuses=reach_statuses, sim_statuses=sim_statuses,
+                       dropped=inputs.dropped if inputs else 0,
+                       fps=round((frames - 1) / elapsed, 2) if elapsed else None,
+                       processing_ms=percentiles(processing), age_ms=percentiles(ages))
+        (data / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+        print("RGB summary", json.dumps(summary), flush=True)
+        if window_open:
+            cv2.destroyWindow(WINDOW)
+    return 0

@@ -1,0 +1,22 @@
+/build/
+/install/
+/log/
+/runs/
+__pycache__/
+.pytest_cache/
+*.pyc
+AGENTS.md
+CLAUDE.md
+
+# Local weights, calibration and machine-specific settings
+*.pt
+*.npy
+/models/fruit
+/.env
+/.env.*
+/.local/
+/.aws/
+/.codex/
+/.agents/
+/.vscode/
+/.idea/

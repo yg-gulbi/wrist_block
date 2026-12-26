@@ -1,0 +1,400 @@
+"""Closed-loop held tracking and one stationary TCP block, opt-in hardware mode.
+
+All lengths are metres except the driver's posx, in base mm and ZYZ degrees.
+No swing, gripper command, automatic restart, queue or return movement.
+"""
+
+from collections import deque
+from threading import Condition, Thread
+from time import monotonic
+
+import numpy as np
+
+from calibrate import tcp_pose
+from check_workspace import Limits
+from follow_driver import BLOCK_ACCEL_MM_S2, BLOCK_SPEED_MM_S
+from prepare import rotation_error
+from rgb_flight import ContactPlane, MAX_AGE_MS
+
+
+STEP = .004
+RADIUS = .050
+DEADBAND = .008
+BLOCK = Limits(max_travel_m=.010, max_speed_mps=BLOCK_SPEED_MM_S*.001,
+               max_accel_mps2=BLOCK_ACCEL_MM_S2*.001, reserve_s=.100)
+WATCHDOG_S = .16  # max wall time from exposure, including processing
+MAX_JOINT_STEP = np.deg2rad(3.)
+
+
+class MotionGuard:
+    """Serialize calls on a private service executor. Stop on loss of vision heartbeat."""
+
+    def __init__(self, driver):
+        self.driver = driver
+        self.lock = Condition()
+        self.deadline = None
+        self.fault = None
+        self.closed = False
+        self.thread = Thread(target=self._watch, name="held-motion-watchdog", daemon=True)
+        self.thread.start()
+
+    def check(self):
+        if self.fault:
+            raise RuntimeError(self.fault)
+        if self.closed:
+            raise RuntimeError("Follow session closed")
+
+    def _watch(self):
+        with self.lock:
+            while not self.closed:
+                wait = None if self.deadline is None else self.deadline-monotonic()
+                if wait is not None and wait <= 0:
+                    self.fault = "Follow watchdog expired. No automatic restart."
+                    self.deadline = None
+                    try:
+                        self.driver.stop()
+                    except Exception as exc:
+                        self.fault += f" STOP UNCONFIRMED. {exc}"
+                    print(self.fault, flush=True)
+                    return
+                self.lock.wait(wait)
+
+    def call(self, func, *args):
+        with self.lock:
+            self.check()
+            return func(*args)
+
+    def heartbeat(self, age_s):
+        with self.lock:
+            self.check()
+            now = monotonic()
+            if self.deadline is not None and now >= self.deadline:
+                raise RuntimeError("Expired motion feedback")
+            self.deadline = now + WATCHDOG_S-age_s
+            self.lock.notify_all()
+
+    def start(self, posx, block, age_s):
+        with self.lock:
+            self.check()
+            if self.deadline is not None:
+                raise RuntimeError("Overlapping motion")
+            # Own even an uncertain acceptance so cleanup attempts a stop.
+            self.heartbeat(age_s)
+            self.driver.move(posx, block=block)
+
+    def finish(self, *, stop):
+        with self.lock:
+            self.check()
+            if self.deadline is not None:
+                self.deadline = None
+                self.lock.notify_all()
+                if stop:
+                    try:
+                        self.driver.stop()
+                    except KeyboardInterrupt as exc:
+                        raise RuntimeError("STOP UNCONFIRMED. Stop confirmation interrupted.") from exc
+
+    def close(self):
+        try:
+            self.finish(stop=True)
+        finally:
+            with self.lock:
+                self.closed = True
+                self.lock.notify_all()
+            self.thread.join()
+
+
+class LiveFollow(ContactPlane):
+    """State machine for one operator-selected apple at a time."""
+
+    def __init__(self, geometry, arm, driver, inputs, clock_ns, *, block=False, drain=lambda: None):
+        super().__init__(geometry)
+        self.arm, self.driver, self.inputs, self.now_ns = arm, driver, inputs, clock_ns
+        self.block = block
+        self.drain = drain
+        self.base = np.asarray(geometry["T_base_tcp"], float)
+        self.q0 = np.asarray(geometry["joint_reference"], float).reshape(6)
+        self.mount = np.linalg.solve(self.base, np.asarray(geometry["T_base_color"], float))
+        q, self.reference, self.solution = driver.snapshot()
+        actual = tcp_pose(self.reference)
+        if (self.normal[1] < .98 or np.linalg.norm(self.face-self.tcp) > 1e-6 or
+                np.max(np.abs(q-self.q0)) > np.deg2rad(.1) or
+                np.linalg.norm(actual[:3, 3]-self.tcp) > .001 or rotation_error(actual, self.base) > .1):
+            raise RuntimeError("Expected verified +Y pose and GripperDA_v1 tip at the TCP")
+        self._check_pose(q, actual)
+        self.rest_pose = actual
+        self.rest = self.current = actual[:3, 3].copy()
+        self.goal = self.contact = self.tid = self.anchor = None
+        self.last_stamp = self.last_hand = self.release = None
+        self.samples = deque(maxlen=6)
+        self.started = self.initial_need = None
+        self.status = "disarmed"
+        self.need = self.left = None
+        self.guard = MotionGuard(driver)
+
+    def close(self):
+        self.guard.close()
+
+    @property
+    def armed(self):
+        return self.tid is not None
+
+    def _check_joints(self, q):
+        if (not np.all((self.arm.lower <= q) & (q <= self.arm.upper)) or
+                np.max(np.abs(q-self.q0)) > np.deg2rad(20.) or
+                not self.table.contains(self.arm.fk(q)[:3, 3])):
+            raise RuntimeError("Joint or model workspace violation")
+
+    def _check_pose(self, q, pose):
+        self._check_joints(q)
+        xyz = pose[:3, 3]
+        if (not self.table.contains(xyz) or np.linalg.norm(xyz-self.tcp) > RADIUS+.001 or
+                abs(xyz[1]-self.tcp[1]) > .001 or rotation_error(pose, self.base) > .1):
+            raise RuntimeError("TCP outside local X/Z tracking region or tool orientation changed")
+
+    def camera(self, stamp_ns):
+        """Use the measured joint bracket at exposure, never a predicted TCP."""
+        q = self.inputs.at(stamp_ns)
+        pose = self.guard.call(self.driver.fk, q)
+        self._check_pose(q, pose)
+        return pose @ self.mount
+
+    def _state(self, status):
+        self.status = status
+        return dict(status=status, armed=self.armed, block=self.block, tcp=self.current.tolist(),
+                    goal=self.goal.tolist() if self.goal is not None else None,
+                    need_ms=self.need, left_ms=self.left)
+
+    def _halt(self):
+        if self.goal is not None:
+            self.guard.finish(stop=True)
+            self.goal = None
+            q, pos, solution = self.driver.snapshot()
+            pose = tcp_pose(pos)
+            self._check_pose(q, pose)
+            if solution != self.solution:
+                raise RuntimeError("IK branch changed")
+            self.rest_pose = pose
+            self.rest = self.current = pose[:3, 3].copy()
+
+    def disarm(self, reason="stopped"):
+        self._halt()
+        self.tid = self.anchor = self.contact = self.release = self.last_hand = None
+        self.samples.clear()
+        if reason not in ("too_late", "aligned", "outside_tcp"):
+            self.need = self.left = None
+        return self._state(reason)
+
+    def _measured_pose(self):
+        self.drain()
+        _, q = self.inputs.latest_joints()
+        pose = self.guard.call(self.driver.fk, q)
+        self._check_pose(q, pose)
+        self.current = pose[:3, 3].copy()
+        return pose
+
+    def _feedback(self):
+        self._measured_pose()
+        delta = self.current-self.rest
+        if self.goal is None:
+            if np.linalg.norm(delta) > .001:
+                raise RuntimeError("Uncommanded TCP displacement")
+        else:
+            direction = self.goal-self.rest
+            u = np.clip((delta @ direction)/(direction @ direction), 0., 1.)
+            if np.linalg.norm(delta-u*direction) > .0015:
+                raise RuntimeError("TCP left commanded segment")
+
+    def _age(self, stamp):
+        return (self.now_ns()-stamp)*1e-9
+
+    def _budget(self, goal, contact):
+        distance = float(np.linalg.norm(goal-self.current))
+        self.need = 1000*(BLOCK.move_time(distance)+BLOCK.reserve_s)
+        self.left = (contact-self.now_ns()*1e-9)*1000
+        return self.need <= self.left
+
+    def _command(self, stamp, goal, contact=None):
+        """One absolute line, verified against controller IK/FK and local model bounds."""
+        blocking = contact is not None
+        max_step = BLOCK.max_travel_m if blocking else STEP
+        if not self.table.contains(goal) or np.linalg.norm(goal-self.tcp) > RADIUS:
+            return self.disarm("outside_tcp")
+        q, pos, solution = self.driver.snapshot()
+        pose = tcp_pose(pos)
+        self._check_pose(q, pose)
+        if solution != self.solution or np.linalg.norm(pose[:3, 3]-self.current) > .001:
+            raise RuntimeError("Controller changed before follow move")
+        self.current = pose[:3, 3].copy()
+        delta = goal-self.current
+        distance = float(np.linalg.norm(delta))
+        if distance > max_step+1e-9:
+            return self.disarm("outside_tcp")
+        if distance <= .001:
+            return self.disarm("aligned") if blocking else self._state("holding")
+        target = self.reference.copy()
+        target[:3] = goal*1000
+        model_start = self.arm.fk(q)
+        for fraction in (.5, 1.):
+            sample = pos+(target-pos)*fraction
+            candidate = self.driver.ik(sample, solution)
+            checked = self.driver.fk(candidate)
+            self._check_pose(candidate, checked)
+            model = self.arm.fk(candidate)
+            if (np.max(np.abs(candidate-q)) > MAX_JOINT_STEP or
+                    np.linalg.norm(checked[:3, 3]-sample[:3]*.001) > .001 or
+                    rotation_error(checked, tcp_pose(sample)) > .1 or
+                    np.linalg.norm(model[:3, 3]-model_start[:3, 3]-fraction*delta) > .001 or
+                    rotation_error(model, model_start) > .1):
+                raise RuntimeError("Controller IK branch, FK or relative displacement mismatch")
+        if not self.driver.idle():
+            raise RuntimeError("Controller moved before command")
+        self.drain()
+        _, latest = self.inputs.latest_joints()
+        if np.max(np.abs(latest-q)) > np.deg2rad(.1):
+            raise RuntimeError("Stale joint reference before command")
+        if blocking and not self._budget(goal, contact):
+            return self.disarm("too_late")
+        age = self._age(stamp)
+        if not 0 <= age <= MAX_AGE_MS*.001:
+            return self.disarm("stale")
+        self.rest, self.goal, self.contact = self.current.copy(), goal.copy(), contact
+        self.started, self.initial_need = monotonic(), self.need
+        self.guard.start(target, blocking, age)
+        return self._state("blocking" if blocking else "following")
+
+    def _monitor(self, stamp):
+        elapsed = monotonic()-self.started
+        if elapsed > 1.25 or (self.contact and self.now_ns()*1e-9 >= self.contact-.05):
+            return self.disarm("cancelled")
+        if not self.guard.call(self.driver.idle) or elapsed < .05:
+            age = self._age(stamp)
+            if not 0 <= age <= MAX_AGE_MS*.001:
+                return self.disarm("stale")
+            self.guard.heartbeat(age)
+            return self._state("blocking" if self.contact else "moving")
+        # A transient idle reading at start is not proof of arrival. Wait for
+        # fresh endpoint feedback, then check controller standby and solution.
+        if np.linalg.norm(self.current-self.goal) > .001:
+            if elapsed > .15:
+                return self.disarm("cancelled")
+            self.guard.heartbeat(self._age(stamp))
+            return self._state("blocking" if self.contact else "moving")
+        self.guard.finish(stop=False)
+        q, pos, solution = self.driver.snapshot()
+        actual = tcp_pose(pos)
+        self._check_pose(q, actual)
+        if np.linalg.norm(actual[:3, 3]-self.goal) > .001 or solution != self.solution:
+            raise RuntimeError("Controller stopped outside commanded endpoint")
+        self.goal = None
+        self.rest_pose = actual
+        self.rest = self.current = actual[:3, 3].copy()
+        return self.disarm("aligned") if self.contact else self._state("holding")
+
+    def _held(self, stamp, point):
+        if self.release is not None:
+            return self.disarm("cancelled")
+        if (point-self.face) @ self.normal < .50:
+            return self.disarm("outside_view")
+        if self.samples:
+            dt = (stamp-self.last_hand)*1e-9
+            if np.linalg.norm(point-self.samples[-1]) > .025 + 1.5*dt:
+                return self.disarm("lost")
+        self.samples.append(point)
+        self.last_hand = stamp
+        acquiring = self.anchor is None
+        if acquiring:
+            if stamp-self.enabled_at > 2_000_000_000:
+                return self.disarm("cancelled")
+            if len(self.samples) < 6 or np.linalg.norm(np.ptp(self.samples, axis=0)) > .030:
+                return self._state("acquiring")
+            self.anchor = np.median(self.samples, axis=0), self.current.copy()
+        return self._follow_held(stamp, point, acquiring)
+
+    def _follow_held(self, stamp, point, acquiring):
+        if acquiring:
+            return self._state("holding")
+        original, start = self.anchor
+        error = start+np.median(list(self.samples)[-3:], axis=0)-original-self.current
+        error[1] = 0.
+        length = float(np.linalg.norm(error))
+        if self.goal is not None:
+            if error @ (self.goal-self.rest) < 0 and length > DEADBAND:
+                return self.disarm("cancelled")
+            return self._monitor(stamp)
+        if length <= DEADBAND:
+            return self._state("holding")
+        goal = self.current + error*((STEP-.0002)/length)
+        goal[1] = self.reference[1]*.001
+        return self._command(stamp, goal)
+
+    def _flight(self, stamp, result, fit):
+        if not self.block or self.anchor is None:
+            return self.disarm("released")
+        if self.release is None:
+            self.release = stamp
+            self._halt()   # never carry a held step into an interception
+        if (stamp-self.release)*1e-9 > 1. or (result["state"] == "held" and
+                                               stamp-self.release > 120_000_000):
+            return self.disarm("cancelled")
+        if fit["status"] in ("late", "outside_tcp"):
+            return self.disarm("too_late" if fit["status"] == "late" else "outside_tcp")
+        if (result["state"] not in ("separated", "flight") or fit["status"] != "confirmed"
+                or not fit.get("ballistic") or not fit.get("inside_tcp")):
+            return self.disarm("cancelled") if self.goal is not None else self._state("released")
+        target = np.asarray(fit["target"], float)
+        contact = float(fit["contact_s"])
+        if (target.shape != (3,) or not np.isfinite(target).all() or not np.isfinite(contact)
+                or not 0. < contact-self.now_ns()*1e-9 <= 1.
+                or abs((target-self.face) @ self.normal) > 1e-6):
+            return self.disarm("cancelled")
+        goal = self.tcp + target-self.face
+        goal[1] = self.reference[1]*.001
+        if self.goal is not None:
+            if np.linalg.norm(goal-self.goal) > .005 or abs(contact-self.contact) >= .005:
+                return self.disarm("cancelled")
+            self.left = (self.contact-self.now_ns()*1e-9)*1000
+            self.need = max(0., self.initial_need-(monotonic()-self.started)*1000)
+            return self._monitor(stamp)
+        if not self._budget(goal, contact):
+            return self.disarm("too_late")
+        return self._command(stamp, goal, contact)
+
+    def update(self, stamp, result, fit, *, enable=False):
+        self.guard.check()
+        if self.contact is None:
+            self.need = self.left = None
+        gap = self.last_stamp is not None and not 0 < stamp-self.last_stamp <= 100_000_000
+        self.last_stamp = stamp
+        if gap or not 0 <= self._age(stamp) <= MAX_AGE_MS*.001:
+            return self.disarm("stale")
+        tid = result["track_id"]
+        if not self.armed and not enable:
+            self._feedback()
+            return self._state("disarmed")
+        if (tid is None or (self.armed and self.tid != tid)
+                or result["state"] not in ("held", "separated", "flight")
+                or result.get("source") not in ("YOLO", "NanoTrack")):
+            return self.disarm("lost")
+        point = np.asarray(result.get("xyz"), float)
+        if point.shape != (3,) or not np.isfinite(point).all() or not result.get("in_view"):
+            return self.disarm("outside_view")
+        if self.goal is not None and self.contact is None and result.get("at_hand") is not True:
+            self._halt()
+            # Stop confirmation may consume this frame's time budget. Never
+            # launch a block on the same frame that interrupted a held step.
+            if not self.block or result.get("at_hand") is not False:
+                return self.disarm("released")
+            self.release = stamp
+            return self._state("released")
+        self._feedback()
+        if not 0 <= self._age(stamp) <= MAX_AGE_MS*.001:
+            return self.disarm("stale")
+        if result["state"] == "held" and result.get("at_hand") is True and result.get("pose_checked"):
+            if not self.armed:
+                self.enabled_at = stamp
+            self.tid = tid
+            return self._held(stamp, point)
+        if self.armed and result.get("at_hand") is False:
+            return self._flight(stamp, result, fit)
+        return self.disarm("lost")

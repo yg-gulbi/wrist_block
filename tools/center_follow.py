@@ -1,0 +1,274 @@
+"""HELD-only image centering around the measured GripperDA_v1 TCP.
+
+The background worker only reads controller state and checks IK/FK. Only the
+live loop can dispatch one checked step, after a new observation of the same ID.
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from time import monotonic
+
+import numpy as np
+from scipy.spatial.transform import Rotation
+
+from calibrate import tcp_pose
+from live_follow import LiveFollow, MAX_JOINT_STEP
+from prepare import rotation_error
+from rgb_flight import MAX_AGE_MS
+from rgb_track import center
+
+
+MAX_ANGLE_DEG = 15.
+STEP_DEG = 1.25
+PLAN_TTL_S = .25
+POSE_TOL_DEG = .10
+
+
+def relative(to, start):
+    """Base-frame rotation vector in radians."""
+    return Rotation.from_matrix(to[:3, :3] @ start[:3, :3].T).as_rotvec()
+
+
+def rotated(pose, vector):
+    target = pose.copy()
+    target[:3, :3] = Rotation.from_rotvec(vector).as_matrix() @ pose[:3, :3]
+    return target
+
+
+def aim(pose, mount, ray, point):
+    """Shortest rotation placing a fixed point on the image-centre ray.
+
+    The camera centre travels on a sphere around the TCP. Intersect the
+    current ray with the sphere of the fruit's TCP distance, then rotate
+    the resulting vector onto the fruit. Both vectors are in base axes.
+    """
+    camera = pose @ mount
+    offset = camera[:3, 3]-pose[:3, 3]
+    direction = camera[:3, :3] @ ray
+    dest = point-pose[:3, 3]
+    radius2 = dest @ dest
+    if radius2 <= offset @ offset:
+        raise RuntimeError("Apple inside camera pivot radius")
+    d = offset @ direction
+    length = np.sqrt(d*d + radius2 - offset @ offset) - d
+    source = offset + length*direction
+    axis = np.cross(source, dest)
+    norm = np.linalg.norm(axis)
+    if norm < 1e-12:
+        return np.zeros(3)
+    return axis * (np.arctan2(norm, source @ dest) / norm)
+
+
+@dataclass(frozen=True)
+class Plan:
+    time: float
+    joints: np.ndarray
+    start: np.ndarray
+    target: np.ndarray
+    step: np.ndarray
+
+
+class CenterFollow(LiveFollow):
+    def __init__(self, geometry, arm, driver, inputs, clock_ns, *, checker, drain=lambda: None):
+        super().__init__(geometry, arm, driver, inputs, clock_ns, block=False, drain=drain)
+        self.checker = checker
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="center-ik")
+        self.pending = self.turn = None
+        self.pose = self.rest_pose
+        self.error = self.band = self.dispatch_age = None
+
+    def close(self):
+        try:
+            super().close()
+        finally:
+            self.worker.shutdown(wait=True, cancel_futures=True)
+
+    def _check_pose(self, q, pose):
+        self._check_joints(q)
+        xyz = pose[:3, 3]
+        if (not self.table.contains(xyz) or np.linalg.norm(xyz-self.tcp) > .001
+                or rotation_error(pose, self.base) > MAX_ANGLE_DEG+POSE_TOL_DEG):
+            raise RuntimeError("Outside fixed TCP or angular centering bounds")
+
+    def _feedback(self):
+        self.pose = self._measured_pose()
+        if self.goal is None:
+            if rotation_error(self.pose, self.rest_pose) > POSE_TOL_DEG:
+                raise RuntimeError("Uncommanded tool rotation")
+            return
+        delta = relative(self.pose, self.turn.start)
+        step = self.turn.step
+        u = np.clip((delta @ step)/(step @ step), 0., 1.)
+        if np.linalg.norm(delta-u*step) > np.deg2rad(.15):
+            raise RuntimeError("Tool left commanded rotation")
+
+    def _state(self, status):
+        state = super()._state(status)
+        state.update(center_mode=True, error_px=self.error.tolist() if self.error is not None else None,
+                     band_px=self.band, angle_deg=float(rotation_error(self.pose, self.base)),
+                     goal_zyz=self.turn.target[3:].tolist() if self.goal is not None else None,
+                     dispatch_age_ms=self.dispatch_age)
+        return state
+
+    def _discard(self):
+        if self.pending is not None:
+            self.pending.cancel()
+            self.pending = None
+
+    def disarm(self, reason="stopped"):
+        self._discard()
+        self.error = self.dispatch_age = None
+        state = super().disarm(reason)
+        self.turn = None
+        self.pose = self.rest_pose
+        return state
+
+    def update(self, stamp, result, fit, *, enable=False):
+        self.dispatch_age = self.error = None
+        size = np.asarray(result.get("image_size"), float)
+        if size.shape != (2,) or not np.isfinite(size).all() or min(size) <= 0:
+            return self.disarm("lost")
+        self.band = max(5., float(min(size))*.015)
+        if result["state"] == "held" and result.get("at_hand") is True:
+            box = np.asarray(result.get("apple"), float)
+            k = np.asarray(result.get("k"), float)
+            if (k.shape != (4,) or box.ndim != 1 or len(box) < 4
+                    or not np.isfinite([*k, *box[:4]]).all()
+                    or min(k[:2]) <= 0 or (box[:2] < 0).any() or (box[2:4] > size).any()
+                    or (box[:2] >= box[2:4]).any()):
+                return self.disarm("lost")
+            self.error = center(box)-size*.5
+            self.focal = k[:2]
+            self.mid = (size*.5-k[2:])/self.focal
+            ray = np.array([*self.mid, 1.])
+            self.ray = ray/np.linalg.norm(ray)
+        return super().update(stamp, result, fit, enable=enable)
+
+    def _projection(self, pose, point):
+        camera = pose @ self.mount
+        local = camera[:3, :3].T @ (point-camera[:3, 3])
+        if local[2] <= 0:
+            raise RuntimeError("Apple behind camera")
+        return (local[:2]/local[2]-self.mid)*self.focal
+
+    def _step(self, point):
+        vector = aim(self.pose, self.mount, self.ray, point)
+        length = np.linalg.norm(vector)
+        if length < 1e-9:
+            return None
+        step = vector * min(.8, np.deg2rad(STEP_DEG)/length)
+        # Approach the angular limit in smaller increments, never command
+        # outside the startup cone even when the apple stays off-centre.
+        while rotation_error(rotated(self.pose, step), self.base) > MAX_ANGLE_DEG:
+            step *= .5
+            if np.linalg.norm(step) < np.deg2rad(.15):
+                return None
+        return step
+
+    def _prepare(self, rest, step):
+        """Read-only worker. No access to the live service executor or inputs."""
+        started = monotonic()
+        q, pos, solution = self.checker.snapshot()
+        pose = tcp_pose(pos)
+        self._check_pose(q, pose)
+        if solution != self.solution or rotation_error(pose, rest) > POSE_TOL_DEG:
+            raise RuntimeError("Controller changed before centering")
+        model_start = self.arm.fk(q)
+        for fraction in (.5, 1.):
+            expected = rotated(pose, fraction*step)
+            if rotation_error(expected, self.base) > MAX_ANGLE_DEG:
+                return None
+            target = pos.copy()
+            target[:3] += fraction*(self.reference[:3]-pos[:3])
+            angles = Rotation.from_matrix(expected[:3, :3]).as_euler("ZYZ", degrees=True)
+            change = (angles-pos[3:]+180.) % 360.-180.
+            if np.max(np.abs(change)) > 2*STEP_DEG:
+                raise RuntimeError("Unexpected ZYZ orientation jump")
+            target[3:] += change
+            candidate = self.checker.ik(target, solution)
+            if np.max(np.abs(candidate-q)) > MAX_JOINT_STEP:
+                raise RuntimeError("IK branch or joint step changed")
+            if np.max(np.abs(candidate-self.q0)) > np.deg2rad(20.):
+                return None
+            checked = self.checker.fk(candidate)
+            self._check_pose(candidate, checked)
+            model = self.arm.fk(candidate)
+            translation = (target[:3]-pos[:3])*.001
+            if (np.linalg.norm(checked[:3, 3]-target[:3]*.001) > .001
+                    or rotation_error(checked, expected) > POSE_TOL_DEG
+                    or np.linalg.norm(model[:3, 3]-model_start[:3, 3]-translation) > .001
+                    or rotation_error(model, rotated(model_start, fraction*step)) > POSE_TOL_DEG):
+                raise RuntimeError("Centering IK, FK or relative rotation mismatch")
+        return Plan(started, q, pose, target, step)
+
+    def _monitor_turn(self, stamp, point):
+        elapsed = monotonic()-self.started
+        if elapsed > 1.25:
+            return self.disarm("cancelled")
+        idle = self.guard.call(self.driver.idle)
+        age = self._age(stamp)
+        if not 0 <= age <= MAX_AGE_MS*.001:
+            return self.disarm("stale")
+        if idle and elapsed >= .05:
+            if rotation_error(self.pose, tcp_pose(self.turn.target)) <= POSE_TOL_DEG:
+                self.guard.finish(stop=False)
+                self.rest_pose, self.rest = self.pose, self.current.copy()
+                self.goal = self.turn = None
+                # Wait for another exposure after reaching the measured endpoint.
+                return self._state("centering")
+            if elapsed > .15:
+                return self.disarm("cancelled")
+        error = self._projection(self.pose, point)
+        if (np.linalg.norm(error) > self.band and
+                aim(self.pose, self.mount, self.ray, point) @ self.turn.step < 0):
+            return self.disarm("cancelled")
+        self.guard.heartbeat(age)
+        return self._state("centering")
+
+    def _follow_held(self, stamp, point, acquiring):
+        if self.goal is not None:
+            return self._monitor_turn(stamp, point)
+        if np.linalg.norm(self.error) <= self.band:
+            self._discard()
+            return self._state("centered")
+        # A depth estimate comes from the ray of the same box. Do not use
+        # conflicting image and world estimates to initiate a turn.
+        projected = self._projection(self.pose, point)
+        if np.linalg.norm(projected-self.error) > self.band:
+            return self.disarm("lost")
+        step = self._step(point)
+        if step is None:
+            self._discard()
+            return self._state("angle_limit")
+        if self.pending is not None:
+            if not self.pending.done():
+                return self._state("preparing")
+            plan = self.pending.result()
+            self.pending = None
+            if plan is None:
+                return self._state("angle_limit")
+            if (monotonic()-plan.time <= PLAN_TTL_S
+                    and np.linalg.norm(step-plan.step) <= np.deg2rad(.35)
+                    and np.linalg.norm(self._projection(tcp_pose(plan.target), point))
+                    < np.linalg.norm(projected)):
+                return self._dispatch(stamp, plan)
+        self.pending = self.worker.submit(self._prepare, self.rest_pose.copy(), step)
+        return self._state("preparing")
+
+    def _dispatch(self, stamp, plan):
+        if (rotation_error(self.pose, plan.start) > POSE_TOL_DEG
+                or not self.guard.call(self.driver.ready)):
+            raise RuntimeError("Controller changed during centering checks")
+        self.drain()
+        _, latest = self.inputs.latest_joints()
+        if np.max(np.abs(latest-plan.joints)) > np.deg2rad(.1):
+            raise RuntimeError("Stale joint reference before centering")
+        age = self._age(stamp)
+        if not 0 <= age <= MAX_AGE_MS*.001 or monotonic()-plan.time > PLAN_TTL_S:
+            return self.disarm("stale")
+        self.started = monotonic()
+        self.dispatch_age = age*1000
+        self.turn = plan
+        self.goal = plan.target[:3]*.001
+        self.guard.start(plan.target, False, age)
+        return self._state("centering")
