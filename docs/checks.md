@@ -123,6 +123,7 @@ python3 tools/check_model.py --urdf "$M0609_URDF" \
 - 회전 오차의 80% 이내, 한 구간 최대 1.25°, +Y 시작 자세 대비 최대 15°까지 명령한다. [MoveLine 속도·가속도](https://manual.doosanrobotics.com/en/programming-manual/3.7.1/publish/movel)의 각속도와 각가속도 설정은 5°/s와 20°/s²이다. 관절별 시작 자세 대비 20° 이내, 한 구간 변화량 3° 이내로 제한한다. 시작 TCP에서 1 mm를 벗어나면 중단한다. 공구와 팔 전체의 충돌 여유는 별도로 확인해야 한다.
 - 별도의 읽기 전용 클라이언트로 경로 중점과 끝점을 확인한다. 새로운 유효 영상에서 같은 사과의 중심 오차를 줄일 수 있는 경로만 선택한다. 최종 명령 전 정지·모드·활성 TCP·관절을 재확인한다. 계획 검사 시작 후 250 ms, 영상 촬영 후 100 ms를 넘긴 경우 해당 명령을 보내지 않는다. 도착 여부는 회전 오차와 제어기 정지 상태로 확인한다. 분리 후 차단 명령을 보내지 않는다.
 - `decisions.csv`의 `error_u_px`, `error_v_px`는 오른쪽과 아래가 양수이고 `band_px`는 허용 반경이다. `angle_deg`는 +Y 자세에서의 회전량이다. `goal_a_deg`, `goal_b_deg`, `goal_c_deg`는 목표 ZYZ 각도, `dispatch_age_ms`는 명령을 보낼 때 촬영 이후 지난 시간이다.
+- 정지 중 `PREPARING`이 이어지면 [중앙 추종 점검 기록](parts/centering/centering.md)을 참고한다. `age_ms`는 제어 점검 전, `decision_age_ms`는 구동 여부를 판정한 시점의 영상 나이다. `decision_stage`로 중단 단계를 확인한다. `summary.json`의 `dispatch_count`는 전송 시각이 기록된 명령 수, `stale_by_stage`는 단계별 시간 초과 횟수다. 명령 수만으로 실제 회전을 판단할 수 없으므로 `angle_deg`와 중심 오차도 함께 확인한다.
 - [모의 제어기 시험](../test/test_center_follow.py)은 상하좌우 이동, 영상 중심과 카메라 주점의 차이, 중앙 부근 떨림, 분리·추적 손실·지연과 진행 중 정지를 확인한다. [M0609 모델 시험](../test/test_center_model.py)은 `M0609_URDF`를 지정해 실행한다. 1280×720 합성 영상에서 정지한 사과의 중심 오차가 11구간 동안 약 197 px에서 2.6 px로 줄어 10.8 px 이내에 들어왔다. 실물 영상 처리 지연과 실제 이동은 별도 검증 대상이다.
 
 ## 단계별 시험 순서

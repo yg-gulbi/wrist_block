@@ -24,7 +24,7 @@ WINDOW = "Wrist RGB | LIVE ARM | SPACE stop | Q exit"
 FIELDS = MEASUREMENT_FIELDS + ("live_status live_armed auto_wait block_enabled tcp_x_m tcp_y_m tcp_z_m "
                                "goal_x_m goal_y_m goal_z_m need_ms left_ms center_mode error_u_px "
                                "error_v_px band_px goal_a_deg goal_b_deg goal_c_deg angle_deg "
-                               "dispatch_age_ms").split()
+                               "dispatch_age_ms decision_age_ms decision_stage").split()
 IDLE_FIT = dict(status="idle", samples=0, stable=0, ballistic=False, inside_tcp=None,
                 target=None, remaining_ms=None, contact_s=None, rms_m=None,
                 uncertainty_m=None, velocity=None, az_mps2=None)
@@ -52,6 +52,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
     data = out / "data"
     data.mkdir(parents=True)
     statuses, states = Counter(), Counter()
+    dispatch_count, stale_by_stage = 0, Counter()
     ages = []
     inputs = None
     try:
@@ -180,12 +181,20 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
                     result["state"] = "flight"
                 error = live.get("error_px")
                 zyz = live.get("goal_zyz")
+                dispatch_age = live.get("dispatch_age_ms")
+                decision_age = live.get("decision_age_ms")
+                stage = live.get("decision_stage")
                 log.writerow((*measurement_row(stamp, result, ms, age, inputs.dropped),
                               live["status"], int(live["armed"]), int(auto_wait), int(block), *live["tcp"],
                               *(live.get("goal") or [None]*3), live.get("need_ms"), live.get("left_ms"),
                               int(center_mode), *(error if error is not None else [None]*2),
                               live.get("band_px"), *(zyz if zyz is not None else [None]*3),
-                              live.get("angle_deg"), live.get("dispatch_age_ms")))
+                              live.get("angle_deg"), dispatch_age, decision_age, stage))
+                if center_mode:
+                    if dispatch_age is not None:
+                        dispatch_count += 1
+                    if live["status"] == "stale":
+                        stale_by_stage[stage or "unknown"] += 1
                 statuses[live["status"]] += 1
                 states[result["state"]] += 1
                 ages.append(age)
@@ -195,6 +204,10 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
                               if live.get("need_ms") is not None and live.get("left_ms") is not None else "")
                     if center_mode and error is not None:
                         timing = f" | dU {error[0]:+.0f} dV {error[1]:+.0f} px"
+                    if stage:
+                        timing += f" | stage {stage}"
+                    if decision_age is not None:
+                        timing += f" | decision age {decision_age:.1f} ms"
                     print(f"LIVE ARM | {previous} | ID {result['track_id']} | TCP "
                           f"{(np.array(live['tcp'])*1000).round(1)} mm | armed={live['armed']}{timing}", flush=True)
                 cv2.imshow(WINDOW, draw(bgr, result, age, ms))
@@ -205,5 +218,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
         summary = dict(frames=len(ages), states=states, live_statuses=statuses, block_enabled=block,
                        center_mode=center_mode,
                        dropped=inputs.dropped if inputs else 0, age_ms=percentiles(ages))
+        if center_mode:
+            summary.update(dispatch_count=dispatch_count, stale_by_stage=stale_by_stage)
         (data / "summary.json").write_text(json.dumps(summary, indent=2)+"\n", encoding="utf-8")
     return 0

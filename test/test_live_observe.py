@@ -107,6 +107,9 @@ class TestLiveObserve(unittest.TestCase):
         summary = json.loads((self.data / "summary.json").read_text())
         self.assertEqual(summary["frames"], len(rows))
         self.assertFalse(summary["center_mode"])
+        self.assertNotIn("dispatch_count", summary)
+        self.assertNotIn("stale_by_stage", summary)
+        self.assertTrue(all(row["decision_age_ms"] == row["decision_stage"] == "" for row in rows))
         self.assertTrue(all(row["center_mode"] == "0" and not row["error_u_px"] for row in rows))
         return rows, summary
 
@@ -171,6 +174,8 @@ class TestLiveObserve(unittest.TestCase):
         summary = json.loads((self.data / "summary.json").read_text())
         self.assertTrue(summary["center_mode"])
         self.assertFalse(summary["block_enabled"])
+        self.assertEqual(summary["dispatch_count"], 2)
+        self.assertEqual(summary["stale_by_stage"], {})
         self.assertEqual(summary["states"], {"held": 9, "separated": 1})
         with (self.data / "decisions.csv").open() as f:
             rows = list(csv.DictReader(f))
@@ -187,6 +192,38 @@ class TestLiveObserve(unittest.TestCase):
             self.assertEqual(rows[6][field], "")
         for notice in ("CENTER HELD", "1.25 deg", "5 deg/s", "15 deg", "No flight move"):
             self.assertIn(notice, str(self.printed.call_args_list))
+
+    def test_center_decision_age_and_stale_stage_diagnostics(self):
+        self.block = False
+        self.ros.create_node.side_effect = [self.service, self.node, Mock()]
+        live.FollowDriver.side_effect = [self.driver, Mock()]
+        image = np.zeros((480, 640, 3), np.uint8)
+        self.inputs.take.side_effect = lambda: (self.frame()[0], image, None, (410., 411., 315., 244.))
+        self.cv.waitKey.side_effect = [-1]*5 + [ord("q")]
+        state = dict(armed=False, center_mode=True, tcp=[.38, .23, .55])
+        self.control.update.side_effect = [
+            dict(state, armed=True, status="centering", dispatch_age_ms=62., decision_age_ms=61.2,
+                 decision_stage="dispatch"),
+            dict(state, status="stale", decision_age_ms=108.4, decision_stage="feedback"),
+            dict(state, status="stale", decision_age_ms=119., decision_stage="feedback"),
+            dict(state, status="stale", decision_age_ms=110.5, decision_stage="dispatch"),
+            dict(state, status="stale"),
+        ]
+        live.observe_live(self.model, self.geometry, self.out, self.arm, block=False, center_mode=True)
+        with (self.data / "decisions.csv").open() as f:
+            rows = list(csv.DictReader(f))
+        fields = ("age_ms", "dispatch_age_ms", "decision_age_ms", "decision_stage")
+        self.assertEqual([[r[k] for k in fields] for r in rows],
+                         [["55.0", "62.0", "61.2", "dispatch"], ["55.0", "", "108.4", "feedback"],
+                          ["55.0", "", "119.0", "feedback"], ["55.0", "", "110.5", "dispatch"],
+                          ["55.0", "", "", ""]])
+        summary = json.loads((self.data / "summary.json").read_text())
+        self.assertEqual(summary["dispatch_count"], 1)
+        self.assertEqual(summary["stale_by_stage"], {"feedback": 2, "dispatch": 1, "unknown": 1})
+        notices = str(self.printed.call_args_list)
+        self.assertIn("stage dispatch | decision age 61.2 ms", notices)
+        self.assertIn("stage feedback | decision age 108.4 ms", notices)
+        self.assertNotIn("119.0 ms", notices)
 
     def test_automatic_held_then_space_and_quit(self):
         self.tracker.update.side_effect = [dict(HELD, state="acquiring"), dict(HELD), dict(HELD)]

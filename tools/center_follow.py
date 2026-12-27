@@ -22,6 +22,10 @@ MAX_ANGLE_DEG = 15.
 STEP_DEG = 1.25
 PLAN_TTL_S = .25
 POSE_TOL_DEG = .10
+# Scheduling margins, not substitutes for checking the actual dispatch age.
+# Reserve 25 ms for the four ready() reads and another 5 ms for current FK.
+READY_BUDGET_MS = 25.
+CHECK_BUDGET_MS = READY_BUDGET_MS + 5.
 
 
 def relative(to, start):
@@ -61,7 +65,6 @@ def aim(pose, mount, ray, point):
 
 @dataclass(frozen=True)
 class Plan:
-    time: float
     joints: np.ndarray
     start: np.ndarray
     target: np.ndarray
@@ -74,8 +77,11 @@ class CenterFollow(LiveFollow):
         self.checker = checker
         self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="center-ik")
         self.pending = self.turn = None
+        self.submitted = None
         self.pose = self.rest_pose
         self.error = self.band = self.dispatch_age = None
+        self.frame_stamp = self.decision_age = self.decision_stage = None
+        self.deferred = False
 
     def close(self):
         try:
@@ -91,6 +97,22 @@ class CenterFollow(LiveFollow):
             raise RuntimeError("Outside fixed TCP or angular centering bounds")
 
     def _feedback(self):
+        self.decision_stage = "feedback"
+        if self.goal is None and self.pending is not None:
+            # While stationary, don't compete with the IK worker for a second
+            # controller FK on a frame that cannot launch a move. The exposure
+            # pose is already checked by camera(). Still require fresh, unchanged
+            # joints. Any frame that can move must run full measured FK below.
+            busy = not self.pending.done()
+            if busy or 1000*self._age(self.frame_stamp) > MAX_AGE_MS-CHECK_BUDGET_MS:
+                self.deferred = True
+                self.decision_stage = "wait_plan" if busy else "wait_frame"
+                self.drain()
+                _, latest = self.inputs.latest_joints()
+                self._check_joints(latest)
+                if np.max(np.abs(latest-self.feedback_q)) > np.deg2rad(.01):
+                    raise RuntimeError("Joints changed while waiting for centering checks")
+                return
         self.pose = self._measured_pose()
         if self.goal is None:
             if rotation_error(self.pose, self.rest_pose) > POSE_TOL_DEG:
@@ -103,11 +125,14 @@ class CenterFollow(LiveFollow):
             raise RuntimeError("Tool left commanded rotation")
 
     def _state(self, status):
+        if self.decision_age is None and self.frame_stamp is not None:
+            self.decision_age = self._age(self.frame_stamp)*1000
         state = super()._state(status)
         state.update(center_mode=True, error_px=self.error.tolist() if self.error is not None else None,
                      band_px=self.band, angle_deg=float(rotation_error(self.pose, self.base)),
                      goal_zyz=self.turn.target[3:].tolist() if self.goal is not None else None,
-                     dispatch_age_ms=self.dispatch_age)
+                     dispatch_age_ms=self.dispatch_age, decision_age_ms=self.decision_age,
+                     decision_stage=self.decision_stage)
         return state
 
     def _discard(self):
@@ -116,6 +141,8 @@ class CenterFollow(LiveFollow):
             self.pending = None
 
     def disarm(self, reason="stopped"):
+        if self.frame_stamp is not None:
+            self.decision_age = self._age(self.frame_stamp)*1000
         self._discard()
         self.error = self.dispatch_age = None
         state = super().disarm(reason)
@@ -125,6 +152,8 @@ class CenterFollow(LiveFollow):
 
     def update(self, stamp, result, fit, *, enable=False):
         self.dispatch_age = self.error = None
+        self.frame_stamp, self.decision_stage, self.decision_age = stamp, "input", None
+        self.deferred = False
         size = np.asarray(result.get("image_size"), float)
         if size.shape != (2,) or not np.isfinite(size).all() or min(size) <= 0:
             return self.disarm("lost")
@@ -167,7 +196,6 @@ class CenterFollow(LiveFollow):
 
     def _prepare(self, rest, step):
         """Read-only worker. No access to the live service executor or inputs."""
-        started = monotonic()
         q, pos, solution = self.checker.snapshot()
         pose = tcp_pose(pos)
         self._check_pose(q, pose)
@@ -199,9 +227,10 @@ class CenterFollow(LiveFollow):
                     or np.linalg.norm(model[:3, 3]-model_start[:3, 3]-translation) > .001
                     or rotation_error(model, rotated(model_start, fraction*step)) > POSE_TOL_DEG):
                 raise RuntimeError("Centering IK, FK or relative rotation mismatch")
-        return Plan(started, q, pose, target, step)
+        return Plan(q, pose, target, step)
 
     def _monitor_turn(self, stamp, point):
+        self.decision_stage = "motion"
         elapsed = monotonic()-self.started
         if elapsed > 1.25:
             return self.disarm("cancelled")
@@ -230,7 +259,15 @@ class CenterFollow(LiveFollow):
             return self._monitor_turn(stamp, point)
         if np.linalg.norm(self.error) <= self.band:
             self._discard()
+            self.decision_stage = "centered"
             return self._state("centered")
+        if self.pending is not None:
+            if monotonic()-self.submitted > PLAN_TTL_S:
+                self.decision_stage = "plan_expired"
+                return self.disarm("stale")
+            if self.deferred:
+                return self._state("preparing")
+        self.decision_stage = "aim"
         # A depth estimate comes from the ray of the same box. Do not use
         # conflicting image and world estimates to initiate a turn.
         projected = self._projection(self.pose, point)
@@ -241,21 +278,28 @@ class CenterFollow(LiveFollow):
             self._discard()
             return self._state("angle_limit")
         if self.pending is not None:
-            if not self.pending.done():
-                return self._state("preparing")
             plan = self.pending.result()
-            self.pending = None
             if plan is None:
+                self.pending = None
                 return self._state("angle_limit")
-            if (monotonic()-plan.time <= PLAN_TTL_S
-                    and np.linalg.norm(step-plan.step) <= np.deg2rad(.35)
+            if (np.linalg.norm(step-plan.step) <= np.deg2rad(.35)
                     and np.linalg.norm(self._projection(tcp_pose(plan.target), point))
                     < np.linalg.norm(projected)):
+                age_ms = 1000*self._age(stamp)
+                if not 0 <= age_ms <= MAX_AGE_MS:
+                    return self.disarm("stale")
+                if age_ms > MAX_AGE_MS-READY_BUDGET_MS:
+                    self.decision_stage = "wait_frame"
+                    return self._state("preparing")
+                self.pending = None
                 return self._dispatch(stamp, plan)
+        self.decision_stage = "plan"
+        self.submitted = monotonic()
         self.pending = self.worker.submit(self._prepare, self.rest_pose.copy(), step)
         return self._state("preparing")
 
     def _dispatch(self, stamp, plan):
+        self.decision_stage = "ready"
         if (rotation_error(self.pose, plan.start) > POSE_TOL_DEG
                 or not self.guard.call(self.driver.ready)):
             raise RuntimeError("Controller changed during centering checks")
@@ -264,10 +308,14 @@ class CenterFollow(LiveFollow):
         if np.max(np.abs(latest-plan.joints)) > np.deg2rad(.1):
             raise RuntimeError("Stale joint reference before centering")
         age = self._age(stamp)
-        if not 0 <= age <= MAX_AGE_MS*.001 or monotonic()-plan.time > PLAN_TTL_S:
+        if monotonic()-self.submitted > PLAN_TTL_S:
+            self.decision_stage = "plan_expired"
+            return self.disarm("stale")
+        if not 0 <= age <= MAX_AGE_MS*.001:
             return self.disarm("stale")
         self.started = monotonic()
-        self.dispatch_age = age*1000
+        self.decision_stage = "dispatch"
+        self.dispatch_age = self.decision_age = age*1000
         self.turn = plan
         self.goal = plan.target[:3]*.001
         self.guard.start(plan.target, False, age)

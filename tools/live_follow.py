@@ -190,6 +190,7 @@ class LiveFollow(ContactPlane):
         _, q = self.inputs.latest_joints()
         pose = self.guard.call(self.driver.fk, q)
         self._check_pose(q, pose)
+        self.feedback_q = q.copy()
         self.current = pose[:3, 3].copy()
         return pose
 

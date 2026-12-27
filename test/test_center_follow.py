@@ -83,7 +83,7 @@ class TestCenter(unittest.TestCase):
 
     def frame(self, enable=False, age=30, **override):
         self.now += 33_333_333
-        stamp = self.now-age*1_000_000
+        stamp = self.now-round(age*1_000_000)
         cam = self.c.camera(stamp)
         local = cam[:3, :3].T @ (self.point-cam[:3, 3])
         u, v = local[:2]*K[:2]/local[2]+K[2:]
@@ -218,8 +218,129 @@ class TestCenter(unittest.TestCase):
             return True
 
         self.robot.ready = slow_ready
-        self.assertEqual(self.frame()["status"], "stale")
+        state = self.frame()
+        self.assertEqual(state["status"], "stale")
+        self.assertEqual(state["decision_stage"], "ready")
+        self.assertAlmostEqual(state["decision_age_ms"], 110.)
+        self.assertFalse(self.frame()["armed"])
         self.assertEqual(self.robot.moves, [])
+
+    def fresh_exposure(self, age, **overrides):
+        # Drive exposures at 30 Hz even when processing time varies sharply.
+        self.now = self.c.last_stamp+round(age*1_000_000)
+        return self.frame(age=age, **overrides)
+
+    def test_recorded_latency_sequence_waits_for_a_fresh_frame(self):
+        self.acquire()
+        plan = self.c.pending
+        plan.result(timeout=2.)
+
+        def delayed_ready():
+            self.now += 25_000_000
+            return True
+
+        with patch.object(self.robot, "ready", side_effect=delayed_ready) as ready:
+            with patch.object(self.c, "_measured_pose", wraps=self.c._measured_pose) as feedback:
+                for age in [86.326, 96.256, 84.371, 74.292]:
+                    state = self.fresh_exposure(age)
+                    self.assertEqual(state["status"], "preparing")
+                    self.assertEqual(state["decision_stage"], "wait_frame")
+                    self.assertAlmostEqual(state["decision_age_ms"], age)
+                    self.assertIsNone(state["dispatch_age_ms"])
+                    self.assertIsNone(state["goal_zyz"])
+                    self.assertIs(self.c.pending, plan)
+                    self.assertTrue(state["armed"])
+                feedback.assert_not_called()
+                ready.assert_not_called()
+                self.assertEqual(self.robot.moves, [])
+                state = self.fresh_exposure(64.361)
+                feedback.assert_called_once_with()
+            ready.assert_called_once_with()
+        self.assertEqual(state["status"], "centering")
+        self.assertEqual(state["decision_stage"], "dispatch")
+        self.assertAlmostEqual(state["dispatch_age_ms"], 89.361)
+        self.assertAlmostEqual(state["decision_age_ms"], 89.361)
+        self.assertEqual(len(self.robot.moves), 1)
+
+    def test_wait_does_not_mask_loss_staleness_or_stop(self):
+        for lost in (dict(at_hand=False), dict(pose_checked=False), dict(track_id=4),
+                     dict(xyz=None), dict(in_view=False), dict(age=101), dict(stop=True)):
+            with self.subTest(lost=lost):
+                self.acquire()
+                self.c.pending.result(timeout=2.)
+                self.assertEqual(self.fresh_exposure(86)["decision_stage"], "wait_frame")
+                if lost.get("stop"):
+                    state = self.c.disarm()
+                else:
+                    state = self.fresh_exposure(**{"age": 85, **lost})
+                self.assertFalse(state["armed"])
+                self.assertIsNone(self.c.pending)
+                self.assertFalse(self.fresh_exposure(60)["armed"])
+                self.assertEqual(self.robot.moves, [])
+
+    def test_wait_confirms_stationary_joints_and_plan_lifetime(self):
+        self.acquire()
+        self.c.pending.result(timeout=2.)
+        self.robot.q[4] = np.deg2rad(.02)
+        with self.assertRaisesRegex(RuntimeError, "Joints changed"):
+            self.fresh_exposure(86.)
+        self.robot.q[4] = 0.
+        self.c.submitted -= .26
+        state = self.fresh_exposure(65.)
+        self.assertEqual(state["status"], "stale")
+        self.assertEqual(state["decision_stage"], "plan_expired")
+        self.assertFalse(state["armed"])
+        self.assertEqual(self.robot.moves, [])
+
+    def test_feedback_can_consume_the_remaining_ready_budget(self):
+        self.acquire()
+        self.c.pending.result(timeout=2.)
+        feedback = self.c._measured_pose
+
+        def delayed_feedback():
+            self.now += 15_000_000
+            return feedback()
+
+        with patch.object(self.c, "_measured_pose", side_effect=delayed_feedback):
+            state = self.fresh_exposure(65.)
+        self.assertEqual(state["decision_stage"], "wait_frame")
+        self.assertAlmostEqual(state["decision_age_ms"], 80.)
+        self.assertEqual(self.robot.moves, [])
+        self.assertEqual(self.fresh_exposure(65.)["status"], "centering")
+
+    def test_true_feedback_timeout_disarms_even_before_first_turn(self):
+        self.acquire()
+        self.c.pending.result(timeout=2.)
+        feedback = self.c._measured_pose
+
+        def expired_feedback():
+            self.now += 40_000_000
+            return feedback()
+
+        with patch.object(self.c, "_measured_pose", side_effect=expired_feedback):
+            state = self.fresh_exposure(65.)
+        self.assertEqual(state["status"], "stale")
+        self.assertEqual(state["decision_stage"], "feedback")
+        self.assertAlmostEqual(state["decision_age_ms"], 105.)
+        self.assertFalse(self.fresh_exposure(60.)["armed"])
+        self.assertEqual(self.robot.moves, [])
+
+    def test_no_old_command_after_recenter_while_waiting(self):
+        self.point = self.at_pixel(15., 0.)
+        self.acquire()
+        self.c.pending.result(timeout=2.)
+        self.assertEqual(self.fresh_exposure(86.)["status"], "preparing")
+        self.point = self.at_pixel(0., 0.)
+        self.assertEqual(self.fresh_exposure(65.)["status"], "centered")
+        self.assertIsNone(self.c.pending)
+        self.assertEqual(self.robot.moves, [])
+
+    def test_motion_always_checks_feedback_even_on_a_tight_frame(self):
+        self.start()
+        self.assertEqual(self.fresh_exposure(86.)["decision_stage"], "motion")
+        self.assertEqual(self.fresh_exposure(101.)["status"], "stale")
+        self.assertEqual(self.robot.stops, 1)
+        self.assertFalse(self.fresh_exposure(60.)["armed"])
 
     def test_controller_changes_after_ik(self):
         self.acquire()
