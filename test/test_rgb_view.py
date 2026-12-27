@@ -319,6 +319,20 @@ class RGBView(unittest.TestCase):
             self.assertNotIn("AUTO /", text)
             self.assertNotIn("ARMED", text)
 
+    def test_tcp_auto_wait_acquisition_and_latched_reason(self):
+        for status, armed, waiting, reason, prompt in (
+                ("disarmed", False, True, None, "AUTO ONCE"),
+                ("acquiring", True, False, None, "Hold still"),
+                ("holding", True, False, None, "ARMED"),
+                ("disarmed", False, False, "lost", "LOST / R to arm")):
+            self.result.update(live=dict(LIVE, tcp_only=True, auto_arm_once=True, armed=armed,
+                                         auto_wait=waiting, status=status, last_stop=reason))
+            _, labels = self.render()
+            text = " ".join(label[0] for label in labels)
+            self.assertIn("TCP BLOCK    " + prompt, text)
+            if status != "holding":
+                self.assertNotIn("TCP BLOCK    ARMED", text)
+
     def test_live_motion_displaces_simulation_and_suppresses_rejected_targets(self):
         self.result.update(state="flight", prediction=REACH, motion=MOTION, track_id=5,
                            apple=(200, 180, 225, 205, .98), source="NanoTrack",

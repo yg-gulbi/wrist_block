@@ -367,7 +367,13 @@ def draw(bgr, result, age_ms, processing_ms):
         mode = "CENTER HELD" if center_mode else ("FOLLOW + BLOCK" if live.get("block") else "FOLLOW ONLY")
         if tcp_only:
             mode = "TCP BLOCK"
-        if armed:
+        if tcp_only and armed and live.get("status") == "acquiring":
+            prompt = "Hold still"
+        elif tcp_only and live.get("auto_wait") and live.get("auto_arm_once"):
+            prompt = "AUTO ONCE"
+        elif tcp_only and live.get("last_stop") and not armed:
+            prompt = live["last_stop"].replace("_", " ").upper() + " / R to arm"
+        elif armed:
             prompt = "ARMED"
         elif live.get("auto_wait"):
             prompt = "AUTO / Hold still"

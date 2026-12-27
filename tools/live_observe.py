@@ -13,7 +13,7 @@ import numpy as np
 from center_follow import CenterFollow
 from follow_driver import FollowDriver
 from live_follow import LiveFollow
-from rgb_flight import FlightPredictor
+from rgb_flight import FlightPredictor, MAX_AGE_MS
 from rgb_input import Inputs
 from rgb_observe import MEASUREMENT_FIELDS, measurement_row, percentiles
 from rgb_track import AppleTracker
@@ -45,7 +45,10 @@ def interruptible():
             signal.signal(sig, handler)
 
 
-def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_only=False):
+def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_only=False,
+                 auto_arm_once=False):
+    if auto_arm_once and not tcp_only:
+        raise ValueError("Automatic single throw requires TCP-only mode")
     if tcp_only and (not block or center_mode):
         raise ValueError("TCP-only mode requires blocking without centering")
     if center_mode and block:
@@ -59,6 +62,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
     ages = []
     inputs = control = search = None
     outcome = "closed"
+    attempts = ready_count = 0
+    last_stop = None
     try:
         with interruptible(), ExitStack() as stack:
             service = rclpy.create_node("wrist_follow_service", enable_rosout=False,
@@ -111,7 +116,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 instructions = ("CENTER HELD | wrist steps <=1.25 deg at 5 deg/s, "
                                 "15 deg maximum from +Y. No flight move.")
             elif tcp_only:
-                control = LiveFollow(measured, arm, driver, inputs, now, block=True, tcp_only=True, drain=drain)
+                control = LiveFollow(measured, arm, driver, inputs, now, block=True, tcp_only=True,
+                                     throw_transition=auto_arm_once, drain=drain)
                 instructions = ("TCP ONLY | Fixed Y and wrist. No held move. "
                                 "One block <=10 mm at 50 mm/s, 250 mm/s^2, 100 ms reserve.")
             else:
@@ -124,11 +130,13 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 predictor = FlightPredictor(dict(measured, face=control.face, normal=control.normal))
             activation = ("DISARMED. R prepares one throw after six stable HELD frames. " if tcp_only
                           else "Automatic follow after six stable HELD frames. ")
+            if auto_arm_once:
+                activation = "AUTO ONCE. Six stable HELD frames prepare one throw without R. "
             print("LIVE ARM | +Y rechecked. " + activation +
                   "SPACE stops, R restarts after stop, Q exits. " + instructions, flush=True)
             first = last = previous = None
             displayed, last_reset = 0., float("-inf")
-            auto_wait = not tcp_only
+            auto_wait = not tcp_only or auto_arm_once
             while rclpy.ok():
                 control.guard.check()
                 rclpy.spin_once(node, timeout_sec=.005)
@@ -144,6 +152,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                     restart = reset and not control.armed and not clicks
                     control.disarm()
                     auto_wait = restart
+                    last_stop = None if restart else "stopped"
                     if key != 32:
                         tracker.reset()
                     clicks.clear()
@@ -159,7 +168,9 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                         live = control.disarm("stale")
                         live["auto_wait"] = auto_wait
                         if tcp_only:
-                            live["tcp_only"] = True
+                            if not auto_wait and last_stop is None:
+                                last_stop = "stale"
+                            live.update(tcp_only=True, auto_arm_once=auto_arm_once, last_stop=last_stop)
                         last = None
                         expired = dict(result, state="track_lost", live=live, apple=None,
                                        prediction=dict(status="stale"), xyz=None, in_view=None)
@@ -186,6 +197,11 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                           and result.get("at_hand") is True and result.get("pose_checked") is True
                           and result["track_id"] is not None and result["source"] in ("NanoTrack", "YOLO")
                           and result.get("in_view") is True and result.get("xyz") is not None)
+                if auto_arm_once and enable:
+                    # A stale image cannot begin the single acquisition.
+                    enable = (0 <= (now()-stamp)*1e-6 <= MAX_AGE_MS and
+                              (last is None or 0 < stamp-last <= 100_000_000))
+                was_armed = tcp_only and control.armed
                 live = control.update(stamp, result, fit, enable=enable)
                 # Before acquiring an anchor, a missed detection can be retried.
                 # Once tracking begins, a stop or loss must stay latched.
@@ -195,8 +211,13 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                     # Consume the local operator's request once, even if the
                     # new track is lost during the six-frame acquisition.
                     if enable:
+                        attempts += 1
                         auto_wait = False
-                    live["tcp_only"] = True
+                    if live["status"] == "holding" and previous == "acquiring":
+                        ready_count += 1
+                    if (was_armed or enable) and not live["armed"]:
+                        last_stop = live["status"]
+                    live.update(tcp_only=True, auto_arm_once=auto_arm_once, last_stop=last_stop)
                 live["auto_wait"] = auto_wait
                 ms = (perf_counter()-start)*1000
                 result.update(live=live, prediction=fit)
@@ -247,7 +268,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                        center_mode=center_mode,
                        dropped=inputs.dropped if inputs else 0, age_ms=percentiles(ages))
         if tcp_only:
-            summary.update(live_tcp_only=True, outcome=outcome,
+            summary.update(live_tcp_only=True, outcome=outcome, auto_arm_once=auto_arm_once,
+                           arming_attempts=attempts, ready_count=ready_count, last_stop=last_stop,
                            dispatch_count=control.dispatch_count if control else 0,
                            ballistic_search_frames=search.used if search else 0)
         if center_mode:

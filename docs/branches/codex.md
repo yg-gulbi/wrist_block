@@ -66,3 +66,15 @@
 | `tools/tcp_telemetry.py` | 실기 차단 전용 토크 기록 없음 | `joint_states`와 두 읽기 전용 서비스로 6축 위치·속도, effort, 관절 및 외력 토크와 누락을 분리한다. |
 
 `test/test_live_tcp.py`, `test/test_live_tcp_flow.py`, `test/test_live_tcp_start.py`, `test/test_tcp_telemetry.py`를 함께 옮긴다. 기존 ROS 인터페이스와 다른 실행 모드의 CSV 열은 유지했다. [L0~L4 근거와 현장 절차](../parts/flight/flight.md#2026-12-27-실기용-tcp-차단)에 따라 오프라인 검증을 마쳤다. 합성 2 mm 차단 요청 1회, 보관 투구 0회다. 실제 동작과 접촉, 토크 기록, 시작 경로의 물리적 간섭과 정지 시간 확인은 현장 인수에 남겼다.
+
+## 2026-12-27 TCP 한 번 자동 준비
+
+기준 `7571367`. 사용자가 요청한 R 없는 첫 투구 준비와 던지기 직전의 추적 유지 기능을 추가했다. 기존 수동 명령과 실기 이동 제한을 유지했다.
+
+| 함께 옮길 경로 | 변경 전 | 변경 후와 이유 |
+|---|---|---|
+| `tools/start_y.py`, `tools/live_observe.py` | +Y 재검사 후 수동 R 필요 | `--move-from-home --block-tcp --auto-arm-once`에서 첫 수집만 자동으로 시작한다. 완료·취소·이탈 후 재시작을 막고 요약에 준비 횟수와 해제 사유를 남긴다. |
+| `tools/live_follow.py` | 손 추종 기준 초과 또는 3D 누락 즉시 해제 | 새 옵션에서 같은 ID의 연속 접근과 손에 든 상태의 최대 2장 깊이 공백을 350 ms 이내 관측한다. 복귀 후 실측 최소 2장과 별도 포물선 확정이 필요하다. |
+| `tools/rgb_view.py` | 수집과 준비 완료가 모두 ARMED로 보임 | AUTO ONCE, 수집, 대기, 투구 전환, 깊이 누락 및 해제 사유를 구분한다. |
+
+`test/test_live_tcp.py`, `test/test_live_tcp_flow.py`, `test/test_live_tcp_start.py`, `test/test_rgb_view.py`도 함께 옮긴다. ROS와 기존 CSV 형식은 유지했다. [A1~A4 검증](../parts/flight/flight.md#2026-12-27-tcp-한-번-자동-준비와-투구-직전-추적)에서 각 투구를 별도 재생했을 때 분리까지 유지 0/3 → 2/3, 미확정 명령 0회다. 실기 인수는 남았다. 별도 미커밋 홈 복귀 및 연속 손목 추종 수정은 포함하지 않았다.

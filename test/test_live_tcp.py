@@ -140,3 +140,77 @@ class LiveTCP(unittest.TestCase):
             self.frame(RELEASED, fit=fit)
         self.doCleanups()
         self.assertEqual(self.robot.stops, 1)
+
+    def test_throw_transition_requires_fixed_y_and_an_established_track(self):
+        with self.assertRaisesRegex(ValueError, "fixed-Y"):
+            LiveFollow(self.g, self.robot, self.robot, self.robot, lambda: self.now,
+                       block=True, throw_transition=True)
+        self.c.throw_transition = True
+        self.frame(enable=True)
+        self.assertEqual(self.frame(dict(HELD, xyz=None))["status"], "outside_view")
+        self.arm()
+        self.assertEqual(self.frame(dict(HELD, xyz=[.32, 1.30, .55]))["status"], "lost")
+        self.assertFalse(self.robot.moves)
+
+    def test_two_missing_depths_then_measured_approach_before_flight(self):
+        self.c.throw_transition = True
+        self.arm()
+        for y in (1.37, 1.33):
+            self.frame(dict(HELD, xyz=[.32, y, .55]))
+        missing = dict(HELD, xyz=None, in_view=None, apple=(0, 0, 20, 20, .9))
+        for _ in range(2):
+            self.assertEqual(self.frame(missing)["status"], "depth_gap")
+        self.assertEqual(self.c.samples[-1][1], 1.33)
+        for y in (1.13, 1.03):
+            self.assertEqual(self.frame(dict(HELD, xyz=[.32, y, .55]))["status"], "throwing")
+        self.assertFalse(self.robot.moves)
+        # A real separated sample is needed to enter the flight state.
+        state = self.frame(dict(RELEASED, xyz=[.32, .93, .55]))
+        self.assertEqual(state["status"], "released")
+        self.assertFalse(self.robot.moves)
+
+    def test_fast_release_only_enters_flight_after_a_consistent_approach(self):
+        self.c.throw_transition = True
+        self.arm()
+        for y in (1.37, 1.27, 1.17):
+            state = self.frame(dict(HELD, xyz=[.32, y, .55]))
+        self.assertEqual(state["status"], "throwing")
+        self.assertFalse(self.robot.moves)
+        self.assertEqual(self.frame(dict(RELEASED, xyz=[.32, 1.07, .55]))["status"], "released")
+        self.assertEqual(self.frame(dict(RELEASED, xyz=None))["status"], "outside_view")
+        self.assertFalse(self.robot.moves)
+
+    def test_throw_must_remain_bounded_and_cannot_move_on_incomplete_depth(self):
+        self.c.throw_transition = True
+        gap = dict(HELD, xyz=None, in_view=None, apple=(0, 0, 20, 20, .9))
+        for invalid in ([gap]*3, [gap, dict(RELEASED, xyz=[.32, 1.27, .55])],
+                        [gap, dict(HELD, xyz=[.32, 1.24, .55]), RELEASED],
+                        [dict(gap, track_id=8)], [dict(gap, apple=None)], [dict(gap, pose_checked=False)],
+                        [dict(HELD, xyz=[.32, 1.18, .55])], [dict(HELD, xyz=[.42, 1.36, .55])],
+                        [dict(HELD, xyz=[.32, 1.27, .55]), dict(HELD, xyz=[.32, 1.30, .55])]):
+            self.arm()
+            self.frame(dict(HELD, xyz=[.32, 1.37, .55]))
+            for sample in invalid:
+                state = self.frame(sample)
+            self.assertFalse(state["armed"], invalid)
+            self.assertFalse(self.robot.moves)
+
+    def test_manual_tcp_keeps_held_step_limit_and_auto_stops_on_moving_gap(self):
+        self.arm()
+        self.frame(dict(HELD, xyz=[.32, 1.37, .55]))
+        self.assertEqual(self.frame(dict(HELD, xyz=[.32, 1.27, .55]))["status"], "lost")
+        self.c.throw_transition = True
+        self.arm()
+        self.assertEqual(self.flight()["status"], "blocking")
+        self.assertFalse(self.frame(dict(HELD, xyz=None, apple=(0, 0, 20, 20, .9)))["armed"])
+        self.assertEqual(self.robot.stops, 1)
+
+    def test_sustained_hand_motion_times_out_before_release(self):
+        self.c.throw_transition = True
+        self.arm()
+        self.frame(dict(HELD, xyz=[.32, 1.37, .55]))
+        for i in range(12):
+            state = self.frame(dict(HELD, xyz=[.32, 1.27-.024*i, .55]))
+            self.assertEqual(state["status"], "throwing" if i < 11 else "cancelled")
+        self.assertFalse(state["armed"])
+        self.assertFalse(self.robot.moves)

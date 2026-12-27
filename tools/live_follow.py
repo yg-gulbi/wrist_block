@@ -14,7 +14,7 @@ from calibrate import tcp_pose
 from check_workspace import Limits
 from follow_driver import BLOCK_ACCEL_MM_S2, BLOCK_SPEED_MM_S
 from prepare import rotation_error
-from rgb_flight import ContactPlane, MAX_AGE_MS
+from rgb_flight import ContactPlane, MAX_AGE_MS, MAX_DEPTH_GAP_S, MAX_FRAME_GAP_S
 
 
 STEP = .004
@@ -107,11 +107,17 @@ class MotionGuard:
 class LiveFollow(ContactPlane):
     """State machine for one operator-selected apple at a time."""
 
-    def __init__(self, geometry, arm, driver, inputs, clock_ns, *, block=False, drain=lambda: None, tcp_only=False):
+    def __init__(self, geometry, arm, driver, inputs, clock_ns, *, block=False, drain=lambda: None,
+                 tcp_only=False, throw_transition=False):
         super().__init__(geometry)
         self.arm, self.driver, self.inputs, self.now_ns = arm, driver, inputs, clock_ns
         if tcp_only and not block:
             raise ValueError("TCP-only control requires blocking")
+        if throw_transition and not tcp_only:
+            raise ValueError("Throw transition requires fixed-Y TCP blocking")
+        self.throw_transition = throw_transition
+        self.throw_start = None
+        self.depth_gaps = self.throw_points = 0
         self.tcp_only = tcp_only
         self.dispatch_count = 0
         self.block = block
@@ -190,6 +196,8 @@ class LiveFollow(ContactPlane):
         self._halt()
         self.tid = self.anchor = self.contact = self.release = self.last_hand = None
         self.samples.clear()
+        self.throw_start = None
+        self.depth_gaps = self.throw_points = 0
         if reason not in ("too_late", "aligned", "outside_tcp"):
             self.need = self.left = None
         return self._state(reason)
@@ -310,6 +318,27 @@ class LiveFollow(ContactPlane):
         self.rest = self.current = actual[:3, 3].copy()
         return self.disarm("aligned") if self.contact else self._state("holding")
 
+    def _hand_depth_gap(self, stamp, result):
+        # Only bridge missing 3D while a stationary arm sees the same held
+        # object approaching. Never invent a point or extend a flight fit.
+        return (self.throw_transition and self.anchor is not None and self.release is None
+                and self.goal is None and result["state"] == "held"
+                and result.get("at_hand") is True and result.get("pose_checked") is True
+                and result.get("apple") is not None and result.get("xyz") is None
+                and result.get("in_view") is not False and self.depth_gaps < 2
+                and self.samples[-2][1]-self.samples[-1][1] > .010
+                and (stamp-self.last_hand)*1e-9 < MAX_DEPTH_GAP_S)
+
+    def _advancing(self, point, dt):
+        # The ordinary held-step gate still rejects jumps from rest. Only a
+        # sustained approach along the previous 3D direction can start a throw.
+        prev = self.samples[-1]-self.samples[-2]
+        step = point-self.samples[-1]
+        distance = np.linalg.norm(step)
+        return (prev[1] < -.010 and step[1] < -.5*dt
+                and distance <= 4.*dt
+                and step @ prev >= .75*distance*np.linalg.norm(prev))
+
     def _held(self, stamp, point):
         if self.release is not None:
             return self.disarm("cancelled")
@@ -317,8 +346,16 @@ class LiveFollow(ContactPlane):
             return self.disarm("outside_view")
         if self.samples:
             dt = (stamp-self.last_hand)*1e-9
-            if np.linalg.norm(point-self.samples[-1]) > .025 + 1.5*dt:
-                return self.disarm("lost")
+            fast = np.linalg.norm(point-self.samples[-1]) > .025 + 1.5*dt
+            if fast or self.throw_start is not None:
+                if (not self.throw_transition or self.anchor is None
+                        or dt > (MAX_DEPTH_GAP_S if self.depth_gaps else MAX_FRAME_GAP_S)
+                        or not self._advancing(point, dt)):
+                    return self.disarm("lost")
+                if self.throw_start is None:
+                    self.throw_start = stamp
+                self.depth_gaps = 0
+                self.throw_points += 1
         self.samples.append(point)
         self.last_hand = stamp
         acquiring = self.anchor is None
@@ -329,7 +366,7 @@ class LiveFollow(ContactPlane):
                 return self._state("acquiring")
             self.anchor = np.median(self.samples, axis=0), self.current.copy()
         if self.tcp_only:
-            return self._state("holding")
+            return self._state("throwing" if self.throw_start is not None else "holding")
         return self._follow_held(stamp, point, acquiring)
 
     def _follow_held(self, stamp, point, acquiring):
@@ -397,6 +434,17 @@ class LiveFollow(ContactPlane):
                 or result["state"] not in ("held", "separated", "flight")
                 or result.get("source") not in ("YOLO", "NanoTrack")):
             return self.disarm("lost")
+        if self.throw_start is not None and self.release is None and stamp-self.throw_start > 350_000_000:
+            return self.disarm("cancelled")
+        if self._hand_depth_gap(stamp, result):
+            self._feedback()
+            if not 0 <= self._age(stamp) <= MAX_AGE_MS*.001:
+                return self.disarm("stale")
+            if self.throw_start is None:
+                self.throw_start = stamp
+            self.depth_gaps += 1
+            self.throw_points = 0
+            return self._state("depth_gap")
         point = np.asarray(result.get("xyz"), float)
         if point.shape != (3,) or not np.isfinite(point).all() or not result.get("in_view"):
             return self.disarm("outside_view")
@@ -417,5 +465,11 @@ class LiveFollow(ContactPlane):
             self.tid = tid
             return self._held(stamp, point)
         if self.armed and result.get("at_hand") is False:
+            if self.throw_start is not None and self.release is None:
+                # Require fresh real centres after any gap and a consistent
+                # departure. Only the separate flight estimator can authorize a move.
+                dt = (stamp-self.last_hand)*1e-9
+                if self.throw_points < 2 or dt > MAX_FRAME_GAP_S or not self._advancing(point, dt):
+                    return self.disarm("lost")
             return self._flight(stamp, result, fit)
         return self.disarm("lost")

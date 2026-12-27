@@ -61,6 +61,41 @@ class TestLiveTCPStart(unittest.TestCase):
         order = ["record", "turn", "load", "live", "close", "shutdown"]
         self.assertEqual([e for e in start.events if e in order], order)
 
+    def test_auto_arm_once_forwarded_only_on_explicit_request(self):
+        start = self.start
+        start.q = start.target.copy()
+        verify_startup = start.live.side_effect
+
+        def live(*args, block, tcp_only, auto_arm_once):
+            return verify_startup(*args, block=block)
+
+        start.live.side_effect = live
+        self.assertEqual(self.invoke("--move-from-home", "--auto-arm-once"), 42)
+        start.live.assert_called_once()
+        self.assertEqual(start.live.call_args.kwargs, dict(block=True, tcp_only=True, auto_arm_once=True))
+        start.robot.move.assert_not_called()
+        start.observe.assert_not_called()
+
+    def test_auto_arm_once_requires_exclusive_live_tcp_mode_before_ros(self):
+        for args in ((), ("--block-tcp",), ("--move-from-home",), ("--observe", "--preview-tcp"),
+                     ("--observe", "--block-tcp"), ("--move-from-home", "--follow-held"),
+                     ("--move-from-home", "--follow-held", "--block"), ("--move-from-home", "--center-held"),
+                     ("--move-from-home", "--block-tcp", "--follow-held"),
+                     ("--move-from-home", "--block-tcp", "--center-held"),
+                     ("--move-from-home", "--block-tcp", "--block"),
+                     ("--move-from-home", "--block-tcp", "--preview-tcp"),
+                     ("--move-from-home", "--block-tcp", "--preview-pad-mm", "60"),
+                     ("--move-from-home", "--block-tcp", "--headless"),
+                     ("--move-from-home", "--block-tcp", "--depth-only")):
+            with self.subTest(args=args), patch.object(sys, "stderr", new_callable=StringIO):
+                with self.assertRaises(SystemExit) as error:
+                    self.start.invoke_cli(*args, "--auto-arm-once", handeye=self.start.root / "handeye.npy")
+                self.assertEqual(error.exception.code, 2)
+        self.start.ros.init.assert_not_called()
+        self.start.controller.assert_not_called()
+        self.telemetry.assert_not_called()
+        self.start.live.assert_not_called()
+
     def test_missing_stop_service_prevents_turn(self):
         del self.services.MoveStop
         with patch.object(sys, "stderr", new_callable=StringIO) as errors, self.assertRaises(SystemExit):

@@ -359,6 +359,8 @@ def validate_follow(args):
     block = getattr(args, "block", False) is True
     center = getattr(args, "center_held", False) is True
     pad = getattr(args, "preview_pad_mm", None)
+    if getattr(args, "auto_arm_once", False) and not getattr(args, "block_tcp", False):
+        raise ValueError("--auto-arm-once requires --move-from-home --block-tcp")
     if getattr(args, "block_tcp", False) and (
             not args.move_from_home or args.observe or args.headless or args.depth_only
             or center or follow or block or getattr(args, "smooth", None) is not None
@@ -394,6 +396,7 @@ def validate_follow(args):
 def run(args):
     follow, block, center = validate_follow(args)
     tcp_only = getattr(args, "block_tcp", False)
+    auto_arm_once = getattr(args, "auto_arm_once", False)
     live = follow or center or tcp_only
     table, target = load_setup(ROOT / "config/start_y.yml")
     preview = {}
@@ -458,7 +461,10 @@ def run(args):
                         handeye = RGB_HANDEYE
                     action = "HOME -> +Y (physical turn)" if at_home else "Already at +Y (no turn)"
                     print(f"STEP 0 | {action} | handeye {handeye}", flush=True)
-                    if tcp_only:
+                    if auto_arm_once:
+                        print("PHYSICAL startup, then ONE automatic TCP block after +Y and six stable "
+                              "HELD frames. No key required. SPACE cancels in the live window.", flush=True)
+                    elif tcp_only:
                         print("PHYSICAL startup motion may begin before R. After +Y, press R to enable "
                               "one fixed-Y TCP block. No held movement.", flush=True)
                     elif center:
@@ -520,7 +526,8 @@ def run(args):
         if center:
             return observe_live(models, measured, out, arm, block=False, center_mode=True)
         if tcp_only:
-            return observe_live(models, measured, out, arm, block=True, tcp_only=True)
+            options = {"auto_arm_once": True} if auto_arm_once else {}
+            return observe_live(models, measured, out, arm, block=True, tcp_only=True, **options)
         if follow:
             return observe_live(models, measured, out, arm, block=block)
         if rgb:
@@ -560,6 +567,9 @@ def main():
     parser.add_argument("--block-tcp", action="store_true",
                         help="PHYSICAL --move-from-home startup, then R enables one fixed-Y TCP block "
                              "after release. No held movement or swing")
+    parser.add_argument("--auto-arm-once", action="store_true",
+                        help="PHYSICAL --move-from-home --block-tcp only. After +Y, prepare one throw "
+                             "without R. SPACE cancels. No automatic rearming")
     parser.add_argument("--block", action="store_true",
                         help="Also enable PHYSICAL blocking after release. Requires --follow-held")
     parser.add_argument("--headless", action="store_true", help="no observation window")
