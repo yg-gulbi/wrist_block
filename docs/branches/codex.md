@@ -28,3 +28,16 @@
 위 파일과 `test/test_block_{cli,estimate,preview}.py`, `test/test_rgb_{observe,replay,view}.py`를 함께 옮긴다. 기존 미커밋 홈 복귀와 연속 추종 변경을 제외했다. ROS 인터페이스와 실기 제어 한도는 그대로다.
 
 기존 RGB 18건에서 확정 행은 유지됐다. ID 5에서 반경 60 mm 적용 시 부족 시간은 347.0 ms에서 222.7 ms가 됐다. 사후 대기점에서는 67.3 ms가 남았지만 가상 도착 뒤 취소됐다. [BL-01~05 설계, 검증과 실측 과제](../parts/flight/flight.md)를 참고한다.
+
+## 2026-12-27 포물선 영상 추적과 TCP 고정 Y 차단 모의
+
+기준은 `0ca9869`이다. 사용자는 손목과 Y를 고정하고 공이 올 X·Z에 TCP를 먼저 정지시키는 방식을 선택했다. 포물선 하강 중에도 영상 검색은 계속한다.
+
+| 함께 옮길 경로 | 기존 기본값 | 추가 기능과 이유 |
+|---|---|---|
+| `tools/start_y.py`, `tools/rgb_observe.py`, `tools/rgb_view.py` | 기존 RGB 관측과 패드 옵션 | 정지 RGB `--observe --preview-tcp`로만 선택한다. 실기·패드 옵션은 혼용하지 않는다. 가상 TCP 위치와 예측 오차 및 3D 검색을 구분한다. |
+| `tools/rgb_track.py`, `tools/tcp_search.py` | 직전 픽셀 속도로 검색 | 새 모드에서 같은 ID의 60 ms 이내 유효한 포물선 추정이 있을 때 다음 노출의 3D 위치를 투영한다. 이동을 보류한 뒤에도 공을 찾는다. |
+| `tools/tcp_preview.py` | 기존 모의는 손을 따라가고 첫 차단 목표를 고정 | 손에 들고 있을 때 TCP 대기, 공 반경만 적용, TCP 기준 Y 고정, 확정 후 X·Z 경로를 제약 내에서 갱신한다. 기존 이동 한도와 정착 시간을 적용한다. |
+| `tools/rgb_replay.py` | 기존 설정 복원 | `--preview-tcp`로 기존 기록을 비교할 수 있다. 새 기록의 `tcp_only` 열로 자동 복원하고 `--no-preview-tcp`로 해제한다. |
+
+`test/test_tcp_{cli,preview,replay,search}.py`, `test/test_rgb_{observe,view}.py`도 함께 옮긴다. 기존 미커밋 홈 복귀와 연속 추종 수정은 포함하지 않는다. ROS 인터페이스와 실기 동작을 유지했다. 기본 재생 25건이 동일했고 새 방식의 한 투구에서 다음 검출 중심까지 평균 오차는 10.85 px에서 3.77 px로 줄었다. 시간 부족과 실제 검출 지속 여부는 남은 과제다. [TCP-01~06 시험과 한계](../parts/flight/flight.md#2026-12-27-tcp만으로-막는-모의)를 참고한다.

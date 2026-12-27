@@ -34,9 +34,9 @@ class RGBView(unittest.TestCase):
             zoom_count=3, apple=None, trail=[], predicted=None, track_id=None,
             xyz=None, in_view=None, at_hand=False, source="")
 
-    def render(self):
+    def render(self, age_ms=104.3):
         with patch.object(cv2, "putText", wraps=cv2.putText) as labels:
-            frame = view.draw(self.bgr, self.result, 104.3, 21.6)
+            frame = view.draw(self.bgr, self.result, age_ms, 21.6)
         self.assertEqual(frame.shape, self.bgr.shape)
         self.assertFalse(self.bgr.any())
         self.assertFalse(np.shares_memory(frame, self.bgr))
@@ -127,6 +127,34 @@ class RGBView(unittest.TestCase):
         text = " ".join(label[0] for label in self.render()[1])
         for value in ("EARLY ONLY", "215", "396", "294 ms"):
             self.assertNotIn(value, text)
+
+    def test_tcp_only_preview_shows_fixed_y_targets_until_expiry(self):
+        self.bgr = np.zeros((480, 848, 3), np.uint8)
+        early = dict(early_x_m=.215, early_z_m=.396, early_left_ms=293.8)
+        self.result.update(state="separated", apple=(200, 180, 225, 205, .98), source="NanoTrack",
+                           prediction=dict(status="collecting", samples=4),
+                           motion=dict(MOTION, status="released", tcp_preview=early))
+        _, labels = self.render(50.)
+        self.assert_label_bounds(labels)
+        text = " ".join(label[0] for label in labels)
+        for value in ("TCP ONLY", "EARLY ONLY", "215", "396", "294 ms"):
+            self.assertIn(value, text)
+        for value in ("PAD", "STANDBY", "Goal"):
+            self.assertNotIn(value, text)
+        self.assertNotIn("EARLY ONLY", " ".join(label[0] for label in self.render(101.)[1]))
+
+        self.result.update(state="flight", prediction=REACH, search_model="ballistic",
+                           motion=dict(MOTION, tcp_preview=dict(tcp_error_m=.0732)))
+        _, labels = self.render(50.)
+        self.assert_label_bounds(labels)
+        text = " ".join(label[0] for label in labels)
+        for value in ("3D search", "TCP target at fixed Y", "X+374", "Z+193", "455 ms left", "Error 73.2 mm"):
+            self.assertIn(value, text)
+        for changes in (dict(status="stale"), dict(reach_status="expired")):
+            self.result["prediction"] = dict(REACH, **changes)
+            text = " ".join(label[0] for label in self.render(50.)[1])
+            for value in ("Error 73.2", "X+374", "455 ms left", "Goal"):
+                self.assertNotIn(value, text)
 
     def test_contact_in_base_mm_and_outside_tcp_warning(self):
         self.result.update(state="flight", apple=(200, 180, 225, 205, .98), source="YOLO",

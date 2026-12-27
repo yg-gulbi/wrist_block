@@ -5,6 +5,8 @@ from functools import lru_cache
 import cv2
 import numpy as np
 
+from rgb_flight import MAX_AGE_MS
+
 
 _INK = (41, 30, 14)
 _TEXT = (248, 245, 240)
@@ -48,7 +50,7 @@ _CONTACT = {
 }
 
 
-def _contact(state, prediction):
+def _contact(state, prediction, *, tcp_only=False):
     """Show only a current, future crossing. Never reuse a previous frame's estimate."""
     if not prediction:
         return _CONTACT["idle"], _CANDIDATE
@@ -63,7 +65,8 @@ def _contact(state, prediction):
             return "No current estimate", _CANDIDATE
         x, y, z = point * 1000.
         time = f"{remaining:.0f}" if remaining >= 1 else "<1"
-        detail = f"X{x:+.0f}  Y{y:+.0f}  Z{z:+.0f} mm    {time} ms left"
+        coords = f"X{x:+.0f}  Z{z:+.0f}" if tcp_only else f"X{x:+.0f}  Y{y:+.0f}  Z{z:+.0f}"
+        detail = f"{coords} mm    {time} ms left"
         if status == "outside_tcp":
             return f"OUTSIDE TCP    {detail}", _CANDIDATE
         return detail, _TRACK
@@ -143,12 +146,13 @@ def _motion(motion, *, live=False):
     """Keep measured and simulated values separate. Suppress rejected goals."""
     phase = motion.get("phase")
     status = motion.get("status", "waiting")
+    tcp_only = not live and "tcp_preview" in motion
     if live:
         active = motion.get("armed", False) and status in (
             "following", "holding", "moving", "blocking", "aligned")
         need, left = motion.get("need_ms"), motion.get("left_ms")
     else:
-        active = ((phase == "held" and status in ("following", "holding")) or
+        active = ((not tcp_only and phase == "held" and status in ("following", "holding")) or
                   (phase == "flight" and status in ("intercepting", "arrived")))
         need, left = motion.get("required_ms"), motion.get("time_left_ms")
     current = "" if live and status == "stale" else _xz_mm(motion.get("tcp"))
@@ -168,7 +172,12 @@ def _motion(motion, *, live=False):
         if timing:
             timing += " ms"
     label = f"7   {status.replace('_', ' ').upper()}" + ("" if live else " (SIM)")
-    if not live and "block" in motion:
+    if tcp_only:
+        label = f"7   TCP ONLY {status.replace('_', ' ').upper()} (SIM)"
+        error = motion["tcp_preview"].get("tcp_error_m")
+        if (active or status == "too_late") and error is not None and np.isfinite(error):
+            position += f"    Error {1000*error:.1f} mm"
+    elif not live and "block" in motion:
         mode = "STANDBY" if phase == "held" and motion["block"]["standby_x_mm"] is not None else "PAD"
         label = f"7   {mode} {status.replace('_', ' ').upper()} (SIM)"
     return label, position, timing, _PERSON if active else _CANDIDATE
@@ -265,6 +274,12 @@ def draw(bgr, result, age_ms, processing_ms):
     show_reach = state == "flight" and live is None
     motion = live if live is not None else result.get("motion")
     prediction = result.get("prediction") or {}
+    tcp_only = live is None and motion is not None and "tcp_preview" in motion
+    if tcp_only and (not -2 <= age_ms <= MAX_AGE_MS or motion.get("status") == "stale"):
+        prediction = dict(status="stale")
+    elif tcp_only and (motion.get("status") == "expired" or prediction.get("reach_status") == "expired"):
+        prediction = dict(status="late", reach_status="expired")
+        motion = dict(motion, status="expired")
     if live is not None and live.get("status") == "stale":
         prediction = dict(status="stale")
     if motion is not None and prediction.get("status") == "stale":
@@ -286,6 +301,8 @@ def draw(bgr, result, age_ms, processing_ms):
         tags.append((f"Zooms {result['zoom_count']}", _SEARCH))
     if result["track_id"] is not None:
         tags.append((f"ID {result['track_id']}", _TEXT))
+    if tcp_only and result.get("search_model") == "ballistic" and motion["status"] != "stale":
+        tags.append(("3D search", _PREDICTION))
     if live is None:
         end = text(w - pad, row, "VIEW ONLY    Q / Esc to exit", right=True)
     else:
@@ -295,15 +312,18 @@ def draw(bgr, result, age_ms, processing_ms):
     for i, (value, fg) in enumerate(tags):
         text(round(start + i * slot), row, value, fg, limit=slot - pad)
     if show_contact:
-        detail, fg = _contact(state, prediction)
-        block = motion.get("block", {}) if live is None and motion else {}
-        if block.get("early_left_ms") is not None and prediction.get("status") in ("collecting", "confirming"):
-            detail = (f"EARLY ONLY   X {1000*block['early_x_m']:.0f}   Z {1000*block['early_z_m']:.0f} mm"
-                      f"   {block['early_left_ms']:.0f} ms")
+        detail, fg = _contact(state, prediction, tcp_only=tcp_only)
+        preview = motion.get("tcp_preview", motion.get("block", {})) if live is None and motion else {}
+        left = preview.get("early_left_ms")
+        if (left is not None and left > 0 and motion["status"] == "released"
+                and prediction.get("status") in ("collecting", "confirming")):
+            detail = (f"EARLY ONLY   X {1000*preview['early_x_m']:.0f}   Z {1000*preview['early_z_m']:.0f} mm"
+                      f"   {left:.0f} ms")
             fg = _CANDIDATE
         y = h - footer + row
         end = text(w - pad, y, detail, fg, .46, right=True, limit=.60 * w)
-        text(pad, y, "5   TCP plane contact estimate", size=.46, limit=end - 2 * pad)
+        title = "5   TCP target at fixed Y" if tcp_only else "5   TCP plane contact estimate"
+        text(pad, y, title, size=.46, limit=end - 2 * pad)
         if show_reach:
             label, detail, speed = _reach(prediction)
             if speed:

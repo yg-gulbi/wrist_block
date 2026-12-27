@@ -245,6 +245,70 @@ class TestRGBObserve(unittest.TestCase):
         self.assertLess(event["followed"]["margin_ms"], 0.)
         self.assertGreater(replay(self.out, no_preview_pad=True)["sim_statuses"]["too_late"], 0)
 
+    def test_tcp_only_replay_matches_observation_and_window_clears_on_timeout(self):
+        scene = geometry()
+        scene["T_base_tcp"][0, 3] = .30
+        scene["object"]["drag_per_s"] = 0.
+        write_yaml(self.out / "pose.yml", scene)
+        ticks = iter([*range(12), None])
+
+        def frame():
+            i = next(ticks)
+            if i is None:
+                self.node.get_clock.return_value.now.return_value.nanoseconds += 60_000_000
+                return None
+            stamp = START + round(i*1e9/30)
+            self.node.get_clock.return_value.now.return_value.nanoseconds = stamp + 50_000_000
+            return stamp, None, None, None
+
+        self.inputs.take.side_effect = frame
+        self.cv.waitKey.side_effect = [-1]*12 + [ord("q")]
+        samples = [dict(HELD, xyz=[.4, 1., .5])]*4
+        for i in range(8):
+            dt = i/30 - .45
+            samples.append(dict(HELD, state="separated", at_hand=False, source="NanoTrack",
+                                search_model="ballistic" if i >= 6 else "linear",
+                                xyz=[.305, .27 - 3*dt, .55 - 2.2*dt - 4.905*dt**2]))
+        self.tracker.update.side_effect = samples
+        summary = self.run_loop(preview_tcp=True)
+        self.node.create_publisher.assert_not_called()
+        self.node.create_client.assert_not_called()
+        search = observer.AppleTracker.call_args.kwargs["search"]
+        self.assertAlmostEqual(search.stamp, 11/30)  # Same relative clock as the tracker.
+        self.assertEqual(summary["ballistic_search_frames"], 0)  # Tracker is mocked.
+        self.assertGreater(summary["early_frames"], 0)
+        self.assertIn("TCP ONLY (SIM)", str(self.printed.call_args_list))
+        expired = observer.draw.call_args_list[-1].args[1]["motion"]
+        self.assertEqual(expired["status"], "stale")
+        self.assertIsNone(expired["goal"])
+        self.assertFalse(expired["tcp_preview"])
+
+        output = self.out / "replay.csv"
+        saved = replay(self.out, output)
+        for key in ("preview_tcp", "early_frames", "tcp_refinements", "sim_statuses"):
+            self.assertEqual(summary[key], saved[key])
+        with (self.data / "decisions.csv").open() as a, output.open() as b:
+            rows = list(csv.DictReader(a))
+            self.assertEqual(len(rows), 12)
+            self.assertNotIn("preview_pad_mm", rows[0])
+            self.assertEqual([r["search_model"] for r in rows[-3:]], ["linear", "ballistic", "ballistic"])
+            for x, y in zip(rows, csv.DictReader(b), strict=True):
+                for key in (*observer.MOTION_FIELDS, *observer.TCP_FIELDS):
+                    self.assertEqual(x[key], y[key], key)
+                self.assertEqual(x["tcp_only"], "1")
+                self.assertEqual(float(x["sim_Y_m"]), .23)
+                if x["prediction_status"] != "confirmed":
+                    self.assertEqual([float(x[k]) for k in ("sim_X_m", "sim_Z_m")], [.30, .55])
+            self.assertEqual(rows[-1]["sim_status"], "intercepting")
+            self.assertAlmostEqual(float(rows[-1]["tcp_error_m"]), .005, places=5)
+
+    def test_tcp_observer_rejects_pad_settings_before_camera_setup(self):
+        for settings in (dict(preview_pad_mm=60.), dict(standby_xz_mm=[300., 550.])):
+            with self.subTest(settings=settings), self.assertRaisesRegex(ValueError, "preview-tcp"):
+                observer.observe(None, {}, self.out, preview_tcp=True, **settings)
+        self.ros.create_node.assert_not_called()
+        self.assertFalse(self.data.exists())
+
     def test_release_cue_earns_one_frame_in_stationary_observation_and_replay(self):
         scene = geometry()
         scene["T_base_tcp"][0, 3] = .30

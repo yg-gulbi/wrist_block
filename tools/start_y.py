@@ -359,6 +359,10 @@ def validate_follow(args):
     block = getattr(args, "block", False) is True
     center = getattr(args, "center_held", False) is True
     pad = getattr(args, "preview_pad_mm", None)
+    if getattr(args, "preview_tcp", False) and (
+            not args.observe or args.depth_only or args.move_from_home or follow or block or center
+            or pad is not None or getattr(args, "standby_xz_mm", None) is not None):
+        raise ValueError("--preview-tcp requires stationary RGB --observe without pad or motion options")
     if pad is None and getattr(args, "standby_xz_mm", None) is not None:
         raise ValueError("--standby-xz-mm requires --preview-pad-mm")
     if pad is not None:
@@ -386,6 +390,8 @@ def run(args):
     live = follow or center
     table, target = load_setup(ROOT / "config/start_y.yml")
     preview = {}
+    if getattr(args, "preview_tcp", False):
+        preview["preview_tcp"] = True
     if getattr(args, "preview_pad_mm", None) is not None:
         preview["preview_pad_mm"] = args.preview_pad_mm
         standby = getattr(args, "standby_xz_mm", None)
@@ -534,6 +540,8 @@ def main():
                         help="Also enable PHYSICAL blocking after release. Requires --follow-held")
     parser.add_argument("--headless", action="store_true", help="no observation window")
     parser.add_argument("--depth-only", action="store_true", help="legacy C++ STEP 1–3 with empty background")
+    parser.add_argument("--preview-tcp", action="store_true",
+                        help="RGB --observe only, simulate stopping the TCP at the ball with fixed Y and wrist")
     parser.add_argument("--preview-pad-mm", type=float, metavar="RADIUS",
                         help="stationary RGB simulation with a circular pad of this radius in mm")
     parser.add_argument("--standby-xz-mm", nargs=2, type=float, metavar=("X", "Z"),

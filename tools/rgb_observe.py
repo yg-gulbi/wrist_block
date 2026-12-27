@@ -14,6 +14,8 @@ from rgb_flight import PreviewPredictor, MAX_AGE_MS, TIMING_FIELDS
 from rgb_motion import MOTION_FIELDS, MotionPreview, motion_values
 from rgb_track import AppleTracker, center, diameter
 from rgb_view import draw
+from tcp_preview import TCP_FIELDS, TCPPreview, tcp_geometry
+from tcp_search import BallSearch
 
 
 WINDOW = "Wrist RGB | Apple tracking"
@@ -66,7 +68,9 @@ def decision(stamp_ns, result, processing, age, dropped):
             *(result["prediction"][key] for key in TIMING_FIELDS),
             *motion_values(result["motion"]).values(),
             int(result["prediction"].get("release_cue_used", False)),
-            *result["motion"].get("block", {}).values())
+            *result["motion"].get("block", {}).values(),
+            *result["motion"].get("tcp_preview", {}).values(),
+            *((result.get("search_model"),) if "tcp_preview" in result["motion"] else ()))
 
 
 def report_motion(motion, elapsed, track_id):
@@ -101,20 +105,29 @@ def percentiles(values):
     return {"p50": round(float(p50), 3), "p95": round(float(p95), 3)}
 
 
-def observe(models, measured, out, headless=False, seconds=None, *, preview_pad_mm=None, standby_xz_mm=None):
+def observe(models, measured, out, headless=False, seconds=None, *,
+            preview_pad_mm=None, standby_xz_mm=None, preview_tcp=False):
     """Run with an initialized rclpy context. Its owner handles shutdown."""
+    pad = preview_pad_mm is not None
+    if preview_tcp and (pad or standby_xz_mm is not None):
+        raise ValueError("--preview-tcp cannot be combined with --preview-pad-mm or --standby-xz-mm")
+    if not pad and standby_xz_mm is not None:
+        raise ValueError("--standby-xz-mm requires --preview-pad-mm")
     import rclpy
     from rclpy.executors import ExternalShutdownException
 
     data = out / "data"
     data.mkdir(parents=True)
-    tracker = AppleTracker(models, measured)
-    predictor = PreviewPredictor(measured)
-    pad = preview_pad_mm is not None
-    if not pad and standby_xz_mm is not None:
-        raise ValueError("--standby-xz-mm requires --preview-pad-mm")
-    preview = BlockPreview(measured, predictor, preview_pad_mm, standby_xz_mm) if pad else MotionPreview(measured)
-    early_frames = 0
+    search = BallSearch() if preview_tcp else None
+    tracker = AppleTracker(models, measured, search=search)
+    predictor = PreviewPredictor(tcp_geometry(measured) if preview_tcp else measured)
+    if preview_tcp:
+        preview, extra = TCPPreview(measured, predictor), (*TCP_FIELDS, "search_model")
+    elif pad:
+        preview, extra = BlockPreview(measured, predictor, preview_pad_mm, standby_xz_mm), BLOCK_FIELDS
+    else:
+        preview, extra = MotionPreview(measured), ()
+    early_frames = tcp_refinements = 0
     statuses, reach_statuses, sim_statuses = Counter(), Counter(), Counter()
     release_cues = 0
     last_prediction = last_motion = None
@@ -149,9 +162,13 @@ def observe(models, measured, out, headless=False, seconds=None, *, preview_pad_
         print(f"STEP 6 | Simulation only, TCP {limits.max_speed_mps:g} m/s, "
               f"{limits.max_accel_mps2:g} m/s^2, {1000*limits.reserve_s:g} ms reserve. "
               "No strike or motion commands.", flush=True)
-        print(f"STEP 7 | SIM ONLY | 7-1 held X/Z up to {1000*preview.speed:g} mm/s, Y fixed. "
-              "7-2 move the virtual TCP to a confirmed contact if time permits. "
-              "The physical arm must stay stationary.", flush=True)
+        if preview_tcp:
+            print("STEP 7 | TCP ONLY (SIM) | Fixed Y and wrist. Hold during HELD and early estimates. "
+                  "Update virtual X/Z on confirmed flight only. No physical motion.", flush=True)
+        else:
+            print(f"STEP 7 | SIM ONLY | 7-1 held X/Z up to {1000*preview.speed:g} mm/s, Y fixed. "
+                  "7-2 move the virtual TCP to a confirmed contact if time permits. "
+                  "The physical arm must stay stationary.", flush=True)
         if pad:
             held = f"standby X/Z {standby_xz_mm} mm" if standby_xz_mm else "follow hand"
             print(f"SIM BLOCK | pad radius {preview_pad_mm:g} mm | HELD {held} | "
@@ -166,7 +183,7 @@ def observe(models, measured, out, headless=False, seconds=None, *, preview_pad_
         inputs = Inputs(node, measured["joint_reference"])
         with (data / "decisions.csv").open("x", newline="", buffering=1) as file:
             log = csv.writer(file)
-            log.writerow([*FIELDS, *BLOCK_FIELDS] if pad else FIELDS)
+            log.writerow([*FIELDS, *extra])
             while rclpy.ok():
                 rclpy.spin_once(node, timeout_sec=.02)
                 frame = inputs.take()
@@ -181,6 +198,8 @@ def observe(models, measured, out, headless=False, seconds=None, *, preview_pad_
                                            motion=dict(result["motion"], status="stale", goal=None,
                                                        required_ms=None, time_left_ms=None),
                                            apple=None, xyz=None, in_view=None, at_hand=False)
+                            if preview_tcp:
+                                expired["motion"]["tcp_preview"] = {}
                             if not show(bgr, expired, age_now, ms):
                                 break
                     continue
@@ -204,9 +223,13 @@ def observe(models, measured, out, headless=False, seconds=None, *, preview_pad_
                 fit = predictor.update(stamp_s, result, age)
                 age = round((node.get_clock().now().nanoseconds - stamp) * 1e-6, 3)
                 fit = predictor.finish(fit, stamp_s, age)
+                if search is not None:
+                    search.update(predictor, fit, seconds_since_first)
                 release_cues += fit.get("release_cue_used", False)
                 motion = preview.update(stamp_s, result, fit, age)
-                early_left = motion.get("block", {}).get("early_left_ms")
+                diagnostics = motion.get("tcp_preview" if preview_tcp else "block", {})
+                early_left = diagnostics.get("early_left_ms")
+                tcp_refinements += diagnostics.get("tcp_refined", 0)
                 if early_left is not None:
                     early_frames += 1
                 sim_statuses[motion["status"]] += 1
@@ -277,6 +300,9 @@ def observe(models, measured, out, headless=False, seconds=None, *, preview_pad_
                        processing_ms=percentiles(processing), age_ms=percentiles(ages))
         if pad:
             summary.update(preview_pad_mm=preview_pad_mm, standby_xz_mm=standby_xz_mm, early_frames=early_frames)
+        if preview_tcp:
+            summary.update(preview_tcp=True, early_frames=early_frames, tcp_refinements=tcp_refinements,
+                           ballistic_search_frames=search.used)
         (data / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print("RGB summary", json.dumps(summary), flush=True)
         if window_open:

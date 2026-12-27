@@ -95,13 +95,14 @@ class AppleTracker:
     """Acquire near a visible wrist. Follow a fixed visual exemplar independently."""
     max_gap = .120
 
-    def __init__(self, models, geometry, *, wrist_camera=None):
+    def __init__(self, models, geometry, *, wrist_camera=None, search=None):
         self.models = models
         self.target = getattr(models, "target", None)
         self.base_color = geometry["T_base_color"]
         # Only moving-camera simulations supply time-indexed poses. The live
         # observer has a stationary wrist and never feeds back a virtual pose.
         self.wrist_camera = wrist_camera
+        self.search = search
         self.radius = geometry["object"]["radius_m"]
         self.origin = geometry["face"].ravel()
         self.normal = geometry["normal"].ravel()
@@ -117,6 +118,8 @@ class AppleTracker:
         return xyz, z
 
     def reset(self):
+        if self.search is not None:
+            self.search.reset()
         self.box = self.stamp = self.first = self.template = self.last_seen = None
         self.click = None
         self.votes = 0
@@ -304,9 +307,14 @@ class AppleTracker:
             self.serial += 1
         return box, source, hand, reach
 
-    def follow(self, stamp, bgr, groups, result):
+    def follow(self, stamp, bgr, groups, result, k):
         dt = stamp-self.stamp
-        prediction = center(self.box) + self.speed*dt
+        prediction = None
+        if self.detached and self.search is not None:
+            prediction = self.search.project(stamp, self.serial, self.base_color, k, bgr.shape)
+            result["search_model"] = "ballistic" if prediction is not None else "linear"
+        if prediction is None:
+            prediction = center(self.box) + self.speed*dt
         gate = max(38., 1.25*diameter(self.box)) + min(95., 600*dt + .6*np.linalg.norm(self.speed)*dt)
         roi = region([prediction], max(110., gate + diameter(self.box)), bgr.shape)
         result.update(predicted=tuple(prediction), track_id=self.serial, trail=list(self.trail),
@@ -353,7 +361,7 @@ class AppleTracker:
             groups = list(wrist_groups(people, wrists))
 
         following = self.locked
-        match = (self.follow(stamp, bgr, groups, result) if following else
+        match = (self.follow(stamp, bgr, groups, result, k) if following else
                  self.acquire(stamp, bgr, depth, k, groups, result))
         if match is None:
             return result
