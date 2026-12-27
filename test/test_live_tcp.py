@@ -86,6 +86,30 @@ class LiveTCP(unittest.TestCase):
         self.assertEqual(self.c.dispatch_count, 1)
         self.assertEqual(len(self.robot.moves), 1)
 
+    def test_track_through_quintic_motion_and_arrive_before_contact(self):
+        self.c.throw_transition = True
+        self.arm()
+        self.assertEqual(self.flight()["status"], "blocking")
+        contact = self.c.contact
+        (goal, _), = self.robot.moves
+        duration = BLOCK.move_time(.002)
+        for i in range(8, 16):
+            s = min(1., (i-7)/30/duration)
+            self.robot.q = (goal-POS)*.001*(10*s**3-15*s**4+6*s**5)
+            if s >= 1:
+                self.robot.finish()
+            self.c.started -= 1/30
+            t = i/30-.68
+            point = [.382, .27-1.13/.68*t, .55-4.905*t*(t+.68)]
+            state = self.frame(dict(RELEASED, xyz=point))
+            if s >= 1:
+                break
+            self.assertEqual(state["status"], "blocking")
+        self.assertEqual(state["status"], "aligned")
+        self.assertFalse(state["armed"])
+        self.assertGreater(contact-self.now*1e-9, BLOCK.reserve_s)
+        self.assertEqual((len(self.robot.moves), self.robot.stops), (1, 0))
+
     def test_lost_or_deviating_ball_stops_command_and_never_chases(self):
         for change in ("lost", "drift", "time"):
             self.arm()
@@ -214,3 +238,68 @@ class LiveTCP(unittest.TestCase):
             self.assertEqual(state["status"], "throwing" if i < 11 else "cancelled")
         self.assertFalse(state["armed"])
         self.assertFalse(self.robot.moves)
+
+    def delayed(self, sample=HELD, age_ms=108, dt_ns=33_333_333):
+        stamp = self.c.last_stamp + dt_ns
+        self.now = stamp + age_ms*1_000_000
+        return self.c.update(stamp, sample, dict(status="idle"))
+
+    def test_recover_same_held_id_only_after_six_fresh_points(self):
+        self.c.throw_transition = True
+        self.arm()
+        self.assertEqual(self.delayed()["status"], "rechecking")
+        self.assertIsNone(self.c.anchor)
+        for i in range(6):
+            state = self.delayed(age_ms=80)
+            self.assertEqual(state["status"], "holding" if i == 5 else "rechecking")
+        self.assertFalse(self.robot.moves)
+        self.assertIsNotNone(self.c.anchor)
+
+    def test_stale_after_feedback_is_recorded_without_appending_to_held(self):
+        self.c.throw_transition = True
+        self.arm()
+        original = self.c._feedback
+        def slow():
+            original()
+            self.now += 7_412_000
+        self.c._feedback = slow
+        state = self.delayed(age_ms=98)
+        self.assertEqual(state["status"], "rechecking")
+        self.assertEqual(self.c.tcp_decision_stage, "feedback")
+        self.assertAlmostEqual(self.c.tcp_decision_age_ms, 105.412)
+        self.assertFalse(self.c.samples)
+        self.assertFalse(self.robot.moves)
+
+    def test_recheck_fails_closed_on_release_loss_gap_or_reversal(self):
+        self.c.throw_transition = True
+        for sample in (RELEASED, dict(HELD, xyz=None), dict(HELD, xyz=[.72, 1.4, .55]),
+                       dict(HELD, track_id=7), dict(HELD, at_hand=False),
+                       dict(HELD, state="coasting"), dict(HELD, pose_checked=False)):
+            self.arm()
+            self.assertEqual(self.delayed()["status"], "rechecking")
+            self.assertFalse(self.delayed(sample, 80)["armed"])
+        self.arm()
+        self.assertFalse(self.delayed(age_ms=151)["armed"])
+        self.frame()  # First ordinary image still has a long exposure gap.
+        self.arm()
+        self.assertFalse(self.delayed(age_ms=80, dt_ns=160_000_000)["armed"])
+        self.arm()
+        for _ in range(8):
+            state = self.delayed()
+        self.assertFalse(state["armed"])
+        self.assertFalse(self.robot.moves)
+
+    def test_no_stale_retry_during_flight_or_motion_and_manual_mode(self):
+        self.arm()
+        self.assertEqual(self.delayed()["status"], "stale")
+        self.c.throw_transition = True
+        self.frame()
+        self.arm()
+        self.assertEqual(self.flight(frames=3)["status"], "released")
+        self.assertFalse(self.delayed()["armed"])
+        self.frame()
+        self.arm()
+        self.assertEqual(self.flight()["status"], "blocking")
+        self.assertEqual(self.delayed()["status"], "stale")
+        self.assertEqual(self.robot.stops, 1)
+        self.assertEqual(len(self.robot.moves), 1)

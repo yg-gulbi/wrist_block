@@ -26,6 +26,11 @@ class TestLiveTCPFlow(unittest.TestCase):
         self.h.inputs.at.side_effect = self.robot.at
         self.h.inputs.latest_joints.side_effect = self.robot.latest_joints
         self.h.inputs.joint_ns = fixtures.START + 10_000_000_000
+        self.h.inputs.pair_age_ms = 44.
+        self.h.inputs.queue_ms = 1.
+        self.h.inputs.overwritten = 3
+        self.receiver = self.enterContext(patch.object(live, "LatestInputs"))
+        self.receiver.return_value.__enter__.return_value = self.h.inputs
         self.h.geometry = dict(geometry(), joint_reference=np.zeros(6))
         self.h.geometry["normal"] = np.array([.01, np.sqrt(.9999), 0.])
         self.h.driver = self.robot
@@ -64,7 +69,7 @@ class TestLiveTCPFlow(unittest.TestCase):
         self.summary = json.loads((h.data / "summary.json").read_text())
         with (h.data / "decisions.csv").open() as f:
             rows = list(csv.DictReader(f))
-        self.assertEqual(len(rows), len(keys))
+        self.assertEqual(len(rows), len(samples))
         self.assertTrue(all(row["live_tcp_only"] == "1" and None not in row.values() for row in rows))
         return rows
 
@@ -86,7 +91,8 @@ class TestLiveTCPFlow(unittest.TestCase):
 
     def test_one_armed_throw_and_continued_search_after_measured_stop(self):
         held = fixtures.HELD
-        rows = self.loop([held]*13 + self.arc() + [held]*8, [-1]*7 + [ord("r")] + [-1]*24)
+        samples = [held]*13 + self.arc() + [held]*8
+        rows = self.loop(samples, [-1]*7 + [ord("r")] + [-1]*(len(samples)-8))
         self.assertTrue(all(row["live_status"] == "disarmed" for row in rows[:7]))
         self.assertEqual(rows[12]["live_status"], "holding")
         (target, block), = self.robot.moves
@@ -163,4 +169,73 @@ class TestLiveTCPFlow(unittest.TestCase):
         self.assertEqual(rows[0]["auto_wait"], "1")
         self.assertEqual(rows[6]["live_status"], "holding")
         self.assertEqual(self.summary["arming_attempts"], 1)
+        self.assertFalse(self.robot.moves)
+
+    def test_camera_silence_before_acquisition_does_not_consume_attempt(self):
+        def frame():
+            if self.h.index == 1:
+                self.h.index += 4
+                self.h.wall += .14
+                return None
+            return self.h.frame()
+
+        self.h.inputs.take.side_effect = frame
+        waiting = dict(fixtures.HELD, state="waiting_ball", track_id=None, xyz=None)
+        rows = self.loop([waiting]+[fixtures.HELD]*7, [-1]*9, auto=True)
+        self.assertEqual(rows[1]["live_status"], "stale")
+        self.assertEqual(rows[1]["auto_wait"], "1")
+        self.assertEqual(rows[2]["live_status"], "acquiring")
+        self.assertEqual(rows[-1]["live_status"], "holding")
+        self.assertEqual(self.summary["arming_attempts"], 1)
+        self.assertFalse(self.robot.moves)
+
+    def test_invalidate_pending_overlay_on_arm_change_and_tracking_loss(self):
+        overlay = self.enterContext(patch.object(live, "LatestOverlay")).return_value
+        overlay.skipped = 0
+        lost = dict(fixtures.HELD, xyz=None)
+        rows = self.loop([fixtures.HELD]*6+[lost], [-1]*7, auto=True)
+        self.assertEqual(rows[-1]["live_status"], "outside_view")
+        self.assertEqual(overlay.invalidate.call_count, 3)  # acquiring, holding, lost
+        overlay.close.assert_called_once()
+        self.assertFalse(self.robot.moves)
+
+    def test_worker_owns_sensor_node_and_short_delay_needs_new_held_evidence(self):
+        def frame():
+            result = self.h.frame()
+            if self.h.index in (8, 9):
+                self.h.clock.now.return_value.nanoseconds += 58_000_000
+            return result
+
+        self.h.inputs.take.side_effect = frame
+        rows = self.loop([fixtures.HELD]*16, [-1]*16, auto=True)
+        self.h.ros.spin_once.assert_not_called()
+        self.receiver.return_value.__exit__.assert_called_once()
+        self.assertEqual(rows[5]["live_status"], "holding")
+        self.assertEqual(rows[7]["decision_stage"], "input")
+        self.assertEqual(float(rows[7]["decision_age_ms"]), 113.)
+        self.assertTrue(all(r["live_status"] == "rechecking" and r["live_armed"] == "0"
+                            for r in rows[7:14]))
+        self.assertEqual(rows[14]["live_status"], "holding")
+        self.assertEqual(self.summary["arming_attempts"], 1)
+        self.assertEqual(self.summary["held_recoveries"], 1)
+        self.assertEqual(self.summary["overwritten"], 3)
+        self.assertEqual(self.summary["latency_ms"]["pair"]["p50"], 44.)
+        self.assertEqual(float(rows[5]["queue_ms"]), 1.)
+        self.assertIsNone(self.summary["last_stop"])
+        self.assertFalse(self.robot.moves)
+
+    def test_stop_during_recheck_cannot_resume_or_dispatch(self):
+        def frame():
+            result = self.h.frame()
+            if self.h.index == 7:
+                self.h.clock.now.return_value.nanoseconds += 52_000_000
+            return result
+
+        self.h.inputs.take.side_effect = frame
+        samples = [fixtures.HELD]*16 + self.arc()
+        rows = self.loop(samples, [-1]*7 + [32] + [-1]*(len(samples)-8), auto=True)
+        self.assertEqual(rows[6]["live_status"], "rechecking")
+        self.assertTrue(all(r["live_armed"] == "0" and r["auto_wait"] == "0" for r in rows[7:]))
+        self.assertEqual(self.summary["last_stop"], "stopped")
+        self.assertEqual(self.summary["held_recoveries"], 0)
         self.assertFalse(self.robot.moves)

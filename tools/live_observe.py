@@ -12,12 +12,14 @@ import numpy as np
 
 from center_follow import CenterFollow
 from follow_driver import FollowDriver
-from live_follow import LiveFollow
+from live_follow import BLOCK, LiveFollow
 from rgb_flight import FlightPredictor, MAX_AGE_MS
 from rgb_input import Inputs
 from rgb_observe import MEASUREMENT_FIELDS, measurement_row, percentiles
 from rgb_track import AppleTracker
 from rgb_view import draw
+from tcp_display import LatestOverlay
+from tcp_input import LatestInputs
 from tcp_search import BallSearch
 
 
@@ -60,7 +62,10 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
     statuses, states = Counter(), Counter()
     dispatch_count, stale_by_stage = 0, Counter()
     ages = []
-    inputs = control = search = None
+    inputs = control = search = overlay = None
+    latency = dict(pair=[], queue=[], decision=[])
+    recovered = 0
+    last_contact = None
     outcome = "closed"
     attempts = ready_count = 0
     last_stop = None
@@ -75,8 +80,13 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
             stack.callback(node.destroy_node)
             if node.get_clock().ros_time_is_active:
                 raise RuntimeError("Physical follow requires a system clock")
-            inputs = Inputs(node, measured["joint_reference"], moving=True)
-            search = BallSearch() if tcp_only else None
+            if auto_arm_once:
+                inputs = stack.enter_context(LatestInputs(node, measured["joint_reference"]))
+                overlay = LatestOverlay(draw)
+                stack.callback(overlay.close)
+            else:
+                inputs = Inputs(node, measured["joint_reference"], moving=True)
+            search = BallSearch(filtered=auto_arm_once) if tcp_only else None
             tracker = AppleTracker(models, measured, search=search) if tcp_only else AppleTracker(models, measured)
             predictor = None if center_mode or tcp_only else FlightPredictor(measured)
 
@@ -84,6 +94,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 return node.get_clock().now().nanoseconds
 
             def drain():
+                if auto_arm_once:
+                    return  # the private executor continuously receives joints
                 # Catch up on measured angles accumulated during vision/IK. Spin
                 # only the sensor node, never a service call inside a callback.
                 for _ in range(16):
@@ -105,7 +117,10 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
             cv2.setMouseCallback(WINDOW, mouse)
             stream = stack.enter_context((data / "decisions.csv").open("x", newline="", buffering=1))
             log = csv.writer(stream)
-            log.writerow(FIELDS + (["live_tcp_only", "search_model", "dispatch_count"] if tcp_only else []))
+            tcp_columns = ["live_tcp_only", "search_model", "dispatch_count"] if tcp_only else []
+            if auto_arm_once:
+                tcp_columns.extend(("pair_age_ms", "queue_ms", "overwritten"))
+            log.writerow(FIELDS + tcp_columns)
             if center_mode:
                 checker_node = rclpy.create_node("wrist_center_checker", enable_rosout=False,
                                                 start_parameter_services=False)
@@ -131,7 +146,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
             activation = ("DISARMED. R prepares one throw after six stable HELD frames. " if tcp_only
                           else "Automatic follow after six stable HELD frames. ")
             if auto_arm_once:
-                activation = "AUTO ONCE. Six stable HELD frames prepare one throw without R. "
+                activation = ("AUTO ONCE. Six stable HELD frames prepare one throw without R. "
+                              "RECHECKING waits for six fresh frames of the same held object. ")
             print("LIVE ARM | +Y rechecked. " + activation +
                   "SPACE stops, R restarts after stop, Q exits. " + instructions, flush=True)
             first = last = previous = None
@@ -139,7 +155,12 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
             auto_wait = not tcp_only or auto_arm_once
             while rclpy.ok():
                 control.guard.check()
-                rclpy.spin_once(node, timeout_sec=.005)
+                if overlay is None:
+                    rclpy.spin_once(node, timeout_sec=.005)
+                else:
+                    rendered = overlay.poll()
+                    if rendered is not None:
+                        cv2.imshow(WINDOW, rendered)
                 key = cv2.waitKey(1) & 255
                 if key in (27, ord("q"), ord("Q")) or cv2.getWindowProperty(WINDOW, cv2.WND_PROP_VISIBLE) < 1:
                     break
@@ -151,6 +172,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 if key == 32 or reset or (clicks and clicks[0] is None):
                     restart = reset and not control.armed and not clicks
                     control.disarm()
+                    if overlay is not None:
+                        overlay.invalidate()
                     auto_wait = restart
                     last_stop = None if restart else "stopped"
                     if key != 32:
@@ -174,6 +197,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                         last = None
                         expired = dict(result, state="track_lost", live=live, apple=None,
                                        prediction=dict(status="stale"), xyz=None, in_view=None)
+                        if overlay is not None:
+                            overlay.invalidate()
                         cv2.imshow(WINDOW, draw(bgr, expired, (now()-stamp)*1e-6, ms))
                     continue
                 stamp, bgr, depth, k = frame
@@ -200,7 +225,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 if auto_arm_once and enable:
                     # A stale image cannot begin the single acquisition.
                     enable = (0 <= (now()-stamp)*1e-6 <= MAX_AGE_MS and
-                              (last is None or 0 < stamp-last <= 100_000_000))
+                              (control.last_stamp is None or 0 < stamp-control.last_stamp <= 100_000_000))
                 was_armed = tcp_only and control.armed
                 live = control.update(stamp, result, fit, enable=enable)
                 # Before acquiring an anchor, a missed detection can be retried.
@@ -215,9 +240,27 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                         auto_wait = False
                     if live["status"] == "holding" and previous == "acquiring":
                         ready_count += 1
+                    if live["status"] == "holding" and previous == "rechecking":
+                        recovered += 1
                     if (was_armed or enable) and not live["armed"]:
                         last_stop = live["status"]
                     live.update(tcp_only=True, auto_arm_once=auto_arm_once, last_stop=last_stop)
+                if auto_arm_once:
+                    # Distinguish a decision from a visual estimate, including
+                    # estimates calculated after the single attempt has ended.
+                    live.update(decision_stage=control.tcp_decision_stage,
+                                decision_age_ms=control.tcp_decision_age_ms,
+                                dispatch_age_ms=control.tcp_dispatch_age_ms)
+                    if live["status"] == "rechecking":
+                        live["armed"] = False
+                    if fit["status"] == "confirmed":
+                        delta = (np.asarray(fit["target"])-live["tcp"])*1000
+                        left = fit["remaining_ms"]
+                        last_contact = dict(stamp_ns=stamp, dx_mm=float(delta[0]), dz_mm=float(delta[2]),
+                                            remaining_ms=left, reachable_mm=BLOCK.reachable(left*.001)*1000)
+                        if fit["stable"] == 3:
+                            print(f"TCP estimate | offset X {delta[0]:+.1f} Z {delta[2]:+.1f} mm | "
+                                  f"{left:.1f} ms left | {live['status']}", flush=True)
                 live["auto_wait"] = auto_wait
                 ms = (perf_counter()-start)*1000
                 result.update(live=live, prediction=fit)
@@ -229,6 +272,11 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 decision_age = live.get("decision_age_ms")
                 stage = live.get("decision_stage")
                 extra = (1, result.get("search_model"), control.dispatch_count) if tcp_only else ()
+                if auto_arm_once:
+                    extra += (round(inputs.pair_age_ms, 3), round(inputs.queue_ms, 3), inputs.overwritten)
+                    for name, value in (("pair", inputs.pair_age_ms), ("queue", inputs.queue_ms),
+                                        ("decision", decision_age)):
+                        latency[name].append(value)
                 log.writerow((*measurement_row(stamp, result, ms, age, inputs.dropped),
                               live["status"], int(live["armed"]), int(auto_wait), int(block), *live["tcp"],
                               *(live.get("goal") or [None]*3), live.get("need_ms"), live.get("left_ms"),
@@ -244,6 +292,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 states[result["state"]] += 1
                 ages.append(age)
                 if previous != live["status"]:
+                    if overlay is not None:
+                        overlay.invalidate()
                     previous = live["status"]
                     timing = (f" | need {live['need_ms']:.1f} ms, left {live['left_ms']:.1f} ms"
                               if live.get("need_ms") is not None and live.get("left_ms") is not None else "")
@@ -255,7 +305,10 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                         timing += f" | decision age {decision_age:.1f} ms"
                     print(f"LIVE ARM | {previous} | ID {result['track_id']} | TCP "
                           f"{(np.array(live['tcp'])*1000).round(1)} mm | armed={live['armed']}{timing}", flush=True)
-                cv2.imshow(WINDOW, draw(bgr, result, age, ms))
+                if overlay is None:
+                    cv2.imshow(WINDOW, draw(bgr, result, age, ms))
+                else:
+                    overlay.submit(bgr, result, age, ms)
                 last, displayed = stamp, monotonic()
     except KeyboardInterrupt:
         outcome = "interrupted"
@@ -272,6 +325,11 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                            arming_attempts=attempts, ready_count=ready_count, last_stop=last_stop,
                            dispatch_count=control.dispatch_count if control else 0,
                            ballistic_search_frames=search.used if search else 0)
+        if auto_arm_once:
+            summary.update(held_recoveries=recovered, last_confirmation=last_contact,
+                           overwritten=inputs.overwritten if inputs is not None else 0,
+                           overlay_skipped=overlay.skipped if overlay is not None else 0,
+                           latency_ms={k: percentiles(v) for k, v in latency.items()})
         if center_mode:
             summary.update(dispatch_count=dispatch_count, stale_by_stage=stale_by_stage)
         (data / "summary.json").write_text(json.dumps(summary, indent=2)+"\n", encoding="utf-8")

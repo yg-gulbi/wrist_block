@@ -78,3 +78,16 @@
 | `tools/rgb_view.py` | 수집과 준비 완료가 모두 ARMED로 보임 | AUTO ONCE, 수집, 대기, 투구 전환, 깊이 누락 및 해제 사유를 구분한다. |
 
 `test/test_live_tcp.py`, `test/test_live_tcp_flow.py`, `test/test_live_tcp_start.py`, `test/test_rgb_view.py`도 함께 옮긴다. ROS와 기존 CSV 형식은 유지했다. [A1~A4 검증](../parts/flight/flight.md#2026-12-27-tcp-한-번-자동-준비와-투구-직전-추적)에서 각 투구를 별도 재생했을 때 분리까지 유지 0/3 → 2/3, 미확정 명령 0회다. 실기 인수는 남았다. 별도 미커밋 홈 복귀 및 연속 손목 추종 수정은 포함하지 않았다.
+
+## 2026-12-27 TCP 자동 차단 지연과 연속 관측
+
+기준 `cb890fb`. 첫 투구 전의 일시적인 영상 지연을 구분하고 초기 비행에서 다음 영상 검색 범위를 잡는다. 기존 `--move-from-home --block-tcp --auto-arm-once`에 적용한다.
+
+| 함께 옮길 경로 | 변경 전 | 변경 후와 이유 |
+|---|---|---|
+| `tools/live_observe.py`, `tools/tcp_input.py`, `tools/tcp_display.py` | 추론 사이에 수신하고 주 루프에서 화면 합성 | 전용 수신, 최신 RGB-D와 노출 자세 한 묶음, 화면 합성 작업 한 개. 상태 전환 시 이전 화면을 버린다. 기존 ROS 인터페이스 유지. 자동 CSV 끝에 정합 나이·대기·교체 누계를 추가한다. |
+| `tools/live_follow.py`, `tools/rgb_view.py` | 100 ms 초과 시 정지 대기도 즉시 해제 | 같은 ID의 정지 대기에서만 최대 150 ms 지연 시 차단 금지 후 2초 안에 실측 6장 재확인. 첫 복귀는 250 ms·100 mm 이내. 비행 중 지연·조작 중지는 해제한다. |
+| `tools/tcp_search.py` | 포물선 검증 전에는 2D 검색 | 초기 측정 3점부터 중력과 항력을 반영해 이미지 검색만 보정한다. 명령 조건과 실측 사용 원칙을 유지한다. |
+| `tools/tcp_standby.py` | 대기 위치에 따른 실제 차단 시간 비교 없음 | 저장한 현재 자세, 손 위치와 이전 예측점을 비교한다. 실기 대기 이동을 추가하지 않았다. |
+
+함께 옮길 시험은 `test/test_live_tcp.py`, `test/test_live_tcp_flow.py`, `test/test_rgb_view.py`, `test/test_tcp_input.py`, `test/test_tcp_display.py`, `test/test_tcp_search.py`, `test/test_tcp_standby.py`다. [B1~B4 근거](../parts/flight/flight.md#2026-12-27-tcp-자동-차단의-지연과-추적-연속성)에서 모의 이동 1회, 보관 실측 명령 0회, 직전 재생 준비 회복 1회를 확인했다. 고정 Y·손목과 10 mm 이동 제한은 유지했다. 실제 지연과 차단 성공 여부는 현장 검증이 필요하다. 별도 작업 중인 홈 복귀·중앙 정렬 변경은 제외했다.

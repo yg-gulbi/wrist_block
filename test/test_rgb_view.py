@@ -323,6 +323,7 @@ class RGBView(unittest.TestCase):
         for status, armed, waiting, reason, prompt in (
                 ("disarmed", False, True, None, "AUTO ONCE"),
                 ("acquiring", True, False, None, "Hold still"),
+                ("rechecking", False, False, None, "PAUSED / Hold still"),
                 ("holding", True, False, None, "ARMED"),
                 ("disarmed", False, False, "lost", "LOST / R to arm")):
             self.result.update(live=dict(LIVE, tcp_only=True, auto_arm_once=True, armed=armed,
