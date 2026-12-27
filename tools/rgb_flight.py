@@ -15,12 +15,17 @@ from check_workspace import Limits, Table
 GRAVITY = np.array([0., 0., -9.81])
 MIN_APPROACH = .20
 MAX_AGE_MS = 100.  # For the RGB preview, never a motion timing allowance.
+MAX_FRAME_GAP_S = .060
 MAX_DEPTH_GAP_S = .110  # Two missing frames plus the returning sample at ~30 Hz.
 DEPTH_SIGMA_M = .006   # Initial noise assumption for the return check, not calibrated accuracy.
 MIN_SPAN_S = .100
 FIT_COUNT = 6
 TIMING_FIELDS = ("reach_status", "move_m", "required_ms", "time_left_ms",
                  "reachable_m", "speed_mps", "gap_frames")
+
+
+def plausible_step(delta, dt):
+    return np.linalg.norm(delta) <= .025 + 12*dt
 
 
 def factors(t, drag):
@@ -181,7 +186,7 @@ class FlightPredictor(ContactPlane):
         if not isfinite(stamp_s) or not -2 <= age_ms <= MAX_AGE_MS:
             self._clear()
             return self._result("stale")
-        if self.last_frame is not None and not 0 < stamp_s-self.last_frame <= .060:
+        if self.last_frame is not None and not 0 < stamp_s-self.last_frame <= MAX_FRAME_GAP_S:
             self._clear()
             return self._result("discontinuity")
         xyz = result.get("xyz")
@@ -200,7 +205,7 @@ class FlightPredictor(ContactPlane):
         if self.samples:
             last_stamp, last = self.samples[-1]
             dt = stamp_s-last_stamp
-            if (dt > MAX_DEPTH_GAP_S or np.linalg.norm(p-last) > .025 + 12*dt or
+            if (dt > MAX_DEPTH_GAP_S or not plausible_step(p-last, dt) or
                     (self.gap_frames and not consistent_return(self.samples, stamp_s, p, self.drag))):
                 self._clear()
                 return self._result("discontinuity")
@@ -290,3 +295,38 @@ class FlightPredictor(ContactPlane):
             status = "confirmed" if details["inside_tcp"] else "outside_tcp"
             details.update(target=target.tolist(), contact_s=contact)
         return self.finish(self._result(status, **details), stamp_s, age_ms)
+
+
+class PreviewPredictor(FlightPredictor):
+    """Fixed-camera simulation only. Recover the first of two separation cues."""
+
+    def __init__(self, geometry):
+        super().__init__(geometry)
+        self._cue = None
+
+    def finish(self, prediction, stamp_s, age_ms):
+        # The observer measures age again after update(), even on idle frames.
+        if not -2 <= age_ms <= MAX_AGE_MS:
+            self._cue = None
+        return super().finish(prediction, stamp_s, age_ms)
+
+    def update(self, stamp_s, result, age_ms):
+        cue, self._cue = self._cue, None
+        fit = super().update(stamp_s, result, age_ms)
+        if (result["state"] == "held" and result.get("at_hand") is False
+                and result["track_id"] is not None and result["source"] in ("YOLO", "NanoTrack")
+                and result.get("in_view") and isfinite(stamp_s) and -2 <= age_ms <= MAX_AGE_MS):
+            point = np.asarray(result.get("xyz"), float)
+            if point.shape == (3,) and np.isfinite(point).all():
+                self._cue = (result["track_id"], stamp_s, point.copy())
+        elif cue is not None and fit["status"] == "collecting" and fit["samples"] == 1:
+            # The current frame passed all separation and measurement checks.
+            # Never discard it if the preceding observation was inconsistent.
+            tid, stamp, point = cue
+            dt = stamp_s-stamp
+            delta = point-self.samples[0][1]
+            if (tid == self.track_id and 0 < dt <= MAX_FRAME_GAP_S
+                    and delta @ self.normal > MIN_APPROACH*dt and plausible_step(delta, dt)):
+                self.samples.appendleft((stamp, point))
+                fit.update(samples=len(self.samples), release_cue_used=True)
+        return fit

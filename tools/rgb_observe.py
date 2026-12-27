@@ -9,7 +9,7 @@ import cv2
 import numpy as np
 
 from rgb_input import Inputs
-from rgb_flight import FlightPredictor, MAX_AGE_MS, TIMING_FIELDS
+from rgb_flight import PreviewPredictor, MAX_AGE_MS, TIMING_FIELDS
 from rgb_motion import MOTION_FIELDS, MotionPreview, motion_values
 from rgb_track import AppleTracker, center, diameter
 from rgb_view import draw
@@ -23,7 +23,7 @@ MEASUREMENT_FIELDS = ("stamp_s count state x_m y_m z_m processing_ms person_coun
           "detector selection prediction_status samples stable ballistic inside_tcp "
           "target_x_m target_y_m target_z_m remaining_ms contact_s rms_m uncertainty_m "
           "vx_mps vy_mps vz_mps az_mps2").split()
-FIELDS = MEASUREMENT_FIELDS + list(TIMING_FIELDS + MOTION_FIELDS)
+FIELDS = MEASUREMENT_FIELDS + list(TIMING_FIELDS + MOTION_FIELDS) + ["release_cue_used"]
 SELECTION = {"captured": "Apple selected. Hold it still for confirmation.",
              "no_red": "No red apple at that point. Click its red centre.",
              "no_wrist": "Keep the apple by a visible wrist and click again."}
@@ -63,7 +63,8 @@ def measurement_row(stamp_ns, result, processing, age, dropped):
 def decision(stamp_ns, result, processing, age, dropped):
     return (*measurement_row(stamp_ns, result, processing, age, dropped),
             *(result["prediction"][key] for key in TIMING_FIELDS),
-            *motion_values(result["motion"]).values())
+            *motion_values(result["motion"]).values(),
+            int(result["prediction"].get("release_cue_used", False)))
 
 
 def report_motion(motion, elapsed, track_id):
@@ -104,9 +105,10 @@ def observe(models, measured, out, headless=False, seconds=None):
     data = out / "data"
     data.mkdir(parents=True)
     tracker = AppleTracker(models, measured)
-    predictor = FlightPredictor(measured)
+    predictor = PreviewPredictor(measured)
     preview = MotionPreview(measured)
     statuses, reach_statuses, sim_statuses = Counter(), Counter(), Counter()
+    release_cues = 0
     last_prediction = last_motion = None
     states, processing, ages = Counter(), [], []
     first = previous = inputs = None
@@ -190,6 +192,7 @@ def observe(models, measured, out, headless=False, seconds=None):
                 fit = predictor.update(stamp_s, result, age)
                 age = round((node.get_clock().now().nanoseconds - stamp) * 1e-6, 3)
                 fit = predictor.finish(fit, stamp_s, age)
+                release_cues += fit.get("release_cue_used", False)
                 motion = preview.update(stamp_s, result, fit, age)
                 sim_statuses[motion["status"]] += 1
                 status = fit["status"]
@@ -251,7 +254,7 @@ def observe(models, measured, out, headless=False, seconds=None):
         node.destroy_node()
         frames = len(ages)
         summary = dict(frames=frames, states=states, prediction_statuses=statuses,
-                       reach_statuses=reach_statuses, sim_statuses=sim_statuses,
+                       reach_statuses=reach_statuses, sim_statuses=sim_statuses, release_cues=release_cues,
                        dropped=inputs.dropped if inputs else 0,
                        fps=round((frames - 1) / elapsed, 2) if elapsed else None,
                        processing_ms=percentiles(processing), age_ms=percentiles(ages))

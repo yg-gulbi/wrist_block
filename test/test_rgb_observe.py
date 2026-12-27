@@ -204,6 +204,59 @@ class TestRGBObserve(unittest.TestCase):
                 for key in observer.MOTION_FIELDS:
                     self.assertEqual(x[key], y[key], key)
 
+    def test_release_cue_earns_one_frame_in_stationary_observation_and_replay(self):
+        scene = geometry()
+        scene["T_base_tcp"][0, 3] = .30
+        scene["object"]["drag_per_s"] = 0.
+        write_yaml(self.out / "pose.yml", scene)
+        ticks = iter(range(10))
+
+        def frame():
+            stamp = START + round(next(ticks)*1e9/30)
+            self.node.get_clock.return_value.now.return_value.nanoseconds = stamp + 50_000_000
+            return stamp, None, None, None
+
+        self.inputs.take.side_effect = frame
+        # The first off-wrist measurement still has the tracker's HELD label.
+        observations = [HELD]
+        for i in range(9):
+            dt = i/30 - .45
+            observations.append(dict(HELD, state="held" if i == 0 else "separated",
+                                     at_hand=False, source="NanoTrack",
+                                     xyz=[.302, .27 - 3*dt, .55 - 2.2*dt - 4.905*dt**2]))
+        self.tracker.update.side_effect = observations
+        summary = self.run_loop(headless=True, seconds=.29)
+        self.assertEqual(summary["release_cues"], 1)
+        self.node.create_publisher.assert_not_called()
+        self.node.create_client.assert_not_called()
+
+        log = self.data / "decisions.csv"
+        original = log.read_bytes()
+        with log.open() as f:
+            reader = csv.DictReader(f)
+            self.assertEqual(reader.fieldnames[-1], "release_cue_used")
+            rows = list(reader)
+        self.assertEqual([r["release_cue_used"] for r in rows], ["0", "0", "1"] + ["0"]*7)
+        self.assertEqual(rows[1]["prediction_status"], "idle")
+        self.assertEqual(rows[2]["samples"], "2")
+        self.assertEqual(rows[8]["sim_status"], "intercepting")
+
+        output, baseline = self.out / "replay.csv", self.out / "baseline.csv"
+        replay(self.out, output)
+        replay(self.out, baseline, release_cue=False)
+        with output.open() as f:
+            actual = list(csv.DictReader(f))
+        with baseline.open() as f:
+            previous = list(csv.DictReader(f))
+        for a, b in zip(actual, rows, strict=True):
+            self.assertEqual(a["status"], b["prediction_status"])
+            for key in ("samples", "stable", "target_x_m", "target_y_m", "target_z_m",
+                        "contact_s", "remaining_ms", *observer.MOTION_FIELDS):
+                self.assertEqual(a[key], b[key], key)
+        self.assertEqual([r["status"] for r in actual].index("confirmed"), 8)
+        self.assertEqual([r["status"] for r in previous].index("confirmed"), 9)
+        self.assertEqual(log.read_bytes(), original)
+
     def test_mouse_and_keyboard_requests_run_before_next_update(self):
         self.inputs.take.side_effect = [(START + i * 10_000_000, None, None, None) for i in range(6)]
         selections = [None, "no_red", "no_wrist", "captured", None, None]

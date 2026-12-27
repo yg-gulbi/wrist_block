@@ -13,6 +13,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from calibrate import write_yaml
+from check_workspace import Limits
 import rgb_replay
 
 
@@ -52,6 +53,60 @@ class TestReplay(unittest.TestCase):
                 write_yaml(path, dict(self.pose, workspace=limits))
                 with self.assertRaisesRegex(ValueError, "workspace"):
                     rgb_replay.geometry(path)
+
+    def test_arrival_budget_accounts_for_speed_acceleration_and_reserve(self):
+        limits = Limits(max_travel_m=None, **LIMITS)
+        zero = np.zeros(3)
+        for distance in (.004, .2):
+            goal = np.array([distance, 0., 0.])
+            result = rgb_replay.arrival_budget(limits, zero, goal, 161.)
+            self.assertAlmostEqual(result["distance_mm"], 1000*distance)
+            self.assertAlmostEqual(result["margin_ms"], 100.-1000*limits.move_time(distance))
+            # Of 161 ms, 100 ms remain for motion after the 61 ms reserve.
+            radius = min(.4*.1/1.875, 2.*.1**2*np.sqrt(3)/10)
+            self.assertAlmostEqual(result["closer_mm"], 1000*(distance-radius))
+        short = rgb_replay.arrival_budget(limits, zero, zero, 60.)
+        self.assertEqual(short["margin_ms"], -1.)
+        self.assertIsNone(short["closer_mm"])
+        self.assertIsNone(short["xz_radius_mm"])
+        self.assertEqual(rgb_replay.arrival_budget(limits, zero, zero, 61.)["closer_mm"], 0.)
+        # After settling, only 3.464 mm of 3D reach remain. A 4 mm Y gap
+        # cannot be compensated by any choice of X and Z.
+        for dy, expected in ((.002, np.sqrt(8.)), (.004, None)):
+            b = rgb_replay.arrival_budget(limits, zero, [.1, dy, 0.], 161.)
+            self.assertAlmostEqual(b["xz_radius_mm"], expected)
+
+    def test_fixed_ready_point_is_an_independent_estimate_per_release(self):
+        # Pad centre 20 mm higher than the TCP. Only the TCP is constrained.
+        self.pose["face"] = self.pose["face"] + np.array([[0.], [0.], [.02]])
+        write_yaml(self.run_dir / "pose.yml", dict(self.pose, workspace=LIMITS))
+        with self.log.open("w", newline="") as f:
+            f.write(HEADER)
+            writer = csv.writer(f)
+            for j in range(2):
+                for i in range(11):
+                    dt = i/30 - .5
+                    writer.writerow([10+j+i/30, "held" if i == 0 else "separated", .35,
+                                     .24-3*dt, .37-2.2*dt-4.905*dt**2, 3, 0, 1, "NanoTrack", 1, 50])
+        original = rgb_replay.replay(self.run_dir)
+        self.assertFalse(original["release_cue"])
+        self.assertEqual(original["confirmations"][0]["line"], 10)
+        trial = rgb_replay.replay(self.run_dir, release_cue=True, ready_xz_mm=(350, 350))
+        self.assertEqual(trial["release_cues"], 2)
+        self.assertEqual(len(trial["confirmations"]), 2)
+        self.assertGreater(trial["confirmed"], 2)
+        event = trial["confirmations"][0]
+        self.assertEqual(event["line"], 9)
+        self.assertAlmostEqual(event["decision_ms"], 7000/30+50.)
+        self.assertAlmostEqual(event["from_separation_ms"], 500.-1000/30)
+        np.testing.assert_allclose(event["goal_mm"], [350., 200., 350.])
+        self.assertAlmostEqual(event["ready"]["required_ms"], 61., places=3)
+        self.assertLess(event["followed"]["margin_ms"], 0.)
+        self.assertGreater(event["ready"]["margin_ms"], 0.)
+        self.assertEqual(trial["sim_statuses"], rgb_replay.replay(self.run_dir, release_cue=True)["sim_statuses"])
+        for xz in ((581, 350), (300, 19), (np.nan, 350)):
+            with self.assertRaisesRegex(ValueError, "outside recorded workspace"):
+                rgb_replay.replay(self.run_dir, ready_xz_mm=xz)
 
     def test_current_view_rechecks_held_points_without_changing_recording(self):
         original = (HEADER +

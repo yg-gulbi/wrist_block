@@ -8,7 +8,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from rgb_flight import FlightPredictor
+from rgb_flight import FlightPredictor, PreviewPredictor
 
 
 def geometry():
@@ -32,6 +32,57 @@ def observation(t, contact=.45, target=(.38, .23, .55), **changes):
 
 def arc(model, frames=8, **kwargs):
     return [model.update(i/30, observation(i/30, **kwargs), 65.) for i in range(frames)]
+
+
+class TestPreviewCue(unittest.TestCase):
+    def test_confirm_one_frame_earlier_only_in_simulation(self):
+        for cls, frame in ((PreviewPredictor, 7), (FlightPredictor, 8)):
+            model = cls(geometry())
+            cue = observation(0, state="held")
+            idle = model.update(0, cue, 55.)
+            self.assertEqual((idle["status"], idle["samples"]), ("idle", 0))
+            self.assertIsNone(idle["target"])
+            cue["xyz"][:] = 0  # The tracker may reuse its input storage.
+            fits = [model.update(i/30, observation(i/30), 55.) for i in range(1, frame+1)]
+            self.assertTrue(all(p["target"] is None for p in fits[:-1]))
+            self.assertEqual([p["stable"] for p in fits[-3:]], [1, 2, 3])
+            self.assertTrue(all(p["samples"] == 6 for p in fits[-3:]))
+            np.testing.assert_allclose(fits[-1]["target"], [.38, .23, .55], atol=1e-6)
+            self.assertAlmostEqual(fits[-1]["contact_s"], .45)
+
+    def test_bad_cue_never_costs_the_current_point(self):
+        for changes in (dict(at_hand=True), dict(at_hand=None), dict(state="tracking"),
+                        dict(track_id=2), dict(source="template"), dict(in_view=False),
+                        dict(xyz=None), dict(xyz=[.3, np.nan, .4]), dict(xyz=[.3, 2.3, .5]),
+                        dict(xyz=[.3, 1., .5])):
+            with self.subTest(changes=changes):
+                model = PreviewPredictor(geometry())
+                model.update(0, observation(0, **({"state": "held"} | changes)), 50.)
+                fit = model.update(1/30, observation(1/30), 50.)
+                self.assertEqual((fit["status"], fit["samples"]), ("collecting", 1))
+                self.assertEqual(model.samples[0][0], 1/30)
+
+    def test_cue_expiry_and_interruption(self):
+        for dt, age, final in ((0., 50., 50.), (-.01, 50., 50.), (.061, 50., 50.),
+                               (.033, 101., 101.), (.033, 50., 101.), (.033, -3., -3.)):
+            model = PreviewPredictor(geometry())
+            cue = model.update(0, observation(0, state="held"), age)
+            model.finish(cue, 0, final)
+            self.assertEqual(model.update(dt, observation(dt), 50.)["samples"], 1)
+        for changes in (dict(state="held", at_hand=True), dict(state="coasting"),
+                        dict(source="template"), dict(xyz=None), dict(in_view=False)):
+            model = PreviewPredictor(geometry())
+            model.update(0, observation(0, state="held"), 50.)
+            model.update(.02, observation(.02, **changes), 50.)
+            self.assertEqual(model.update(.04, observation(.04), 50.)["samples"], 1)
+
+    def test_moving_hand_without_a_ballistic_arc(self):
+        model = PreviewPredictor(geometry())
+        for i in range(12):
+            row = observation(i/30, state="held" if i == 0 else "separated", xyz=[.3, 1.5-i*.05, .6])
+            fit = model.update(i/30, row, 50.)
+            self.assertIsNone(fit["target"])
+        self.assertEqual(fit["status"], "non_ballistic")
 
 
 class TestFlight(unittest.TestCase):

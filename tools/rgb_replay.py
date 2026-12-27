@@ -13,7 +13,7 @@ import numpy as np
 
 from calibrate import numeric
 from prepare import RGB_OBSERVATION
-from rgb_flight import FlightPredictor, TIMING_FIELDS
+from rgb_flight import FlightPredictor, PreviewPredictor, TIMING_FIELDS
 from rgb_motion import MotionPreview, MOTION_FIELDS, motion_values
 from rgb_track import in_observation
 
@@ -71,19 +71,49 @@ def measurement(row):
                 xyz=list(map(number, xyz)) if any(xyz) else None, in_view=flags[row["in_view"]])
 
 
-def replay(run, out=None, *, current_view=False):
+def arrival_budget(limits, origin, goal, left_ms):
+    """Straight-line simulation from rest, including the recorded settling reserve."""
+    delta = np.subtract(goal, origin)
+    distance = float(np.linalg.norm(delta))
+    required = 1000*(limits.move_time(distance) + limits.reserve_s)
+    radius = limits.reachable(left_ms*.001)
+    # Even a zero-length move cannot meet a deadline shorter than the reserve.
+    closer = xz_radius = None
+    if left_ms >= 1000*limits.reserve_s:
+        closer = max(0., distance-radius)
+        # With ready Y fixed, some reach is already spent on the depth change.
+        if abs(delta[1]) <= radius:
+            xz_radius = float(np.sqrt(radius**2-delta[1]**2))
+    return dict(distance_mm=1000*distance, required_ms=required, margin_ms=left_ms-required,
+                xz_radius_mm=None if xz_radius is None else 1000*xz_radius,
+                closer_mm=None if closer is None else 1000*closer)
+
+
+def replay(run, out=None, *, current_view=False, release_cue=None, ready_xz_mm=None):
     """Read a snapshot, ignoring a final uncommitted line from a running observer."""
     if out is not None and out.exists():
         raise FileExistsError(f"Choose a new output file. Already exists: {out}")
     pose = geometry(run / "pose.yml")
-    predictor = FlightPredictor(pose)
     motion = MotionPreview(pose)
+    ready = None
+    if ready_xz_mm is not None:
+        x, z = ready_xz_mm
+        ready = np.array([x*.001, motion.tcp[1], z*.001])
+        if not motion.table.contains(ready):
+            raise ValueError("Hypothetical ready TCP outside recorded workspace")
     data, _, tail = (run / "data/decisions.csv").read_bytes().rpartition(b"\n")
     rows = csv.DictReader(StringIO(data.decode("utf-8-sig")), strict=True)
     missing = REQUIRED.difference(rows.fieldnames or [])
     if missing:
         raise ValueError("Expected an RGB decisions.csv. Missing " + ", ".join(sorted(missing)))
     legacy = "prediction_status" not in rows.fieldnames
+    if release_cue is None:
+        release_cue = "release_cue_used" in rows.fieldnames
+    predictor = PreviewPredictor(pose) if release_cue else FlightPredictor(pose)
+    release_cues = 0
+    confirmations = []
+    release_start = None
+    reported = False
     predictions = StringIO()
     writer = csv.writer(predictions)
     writer.writerow(OUTPUT)
@@ -121,6 +151,11 @@ def replay(run, out=None, *, current_view=False):
             hand_xyz += 1
             hand_in_view += bool(result["in_view"])
         track = result["track_id"]
+        if track != active or result["state"] != "separated":
+            release_start = None
+        if result["state"] == "separated" and release_start is None:
+            release_start = stamp
+            reported = False
         if track != active:
             active, start = track, stamp
             ballistic_start = None
@@ -132,6 +167,7 @@ def replay(run, out=None, *, current_view=False):
                 tracked_in_view += bool(result["in_view"])
         # The recorded age includes processing. Let the live predictor own the sample window.
         p = predictor.update(stamp, result, age)
+        release_cues += p.get("release_cue_used", False)
         preview = motion.update(stamp, result, p, age)
         sim_statuses[preview["status"]] += 1
         statuses[p["status"]] += 1
@@ -139,6 +175,18 @@ def replay(run, out=None, *, current_view=False):
         if p["status"] == "confirmed" and timing_example is None:
             timing_example = {key: p.get(key) for key in TIMING_FIELDS}
             timing_example.update(elapsed_s=stamp-first, track_id=track, motion=preview)
+        if p["status"] == "confirmed" and not reported and p["contact_s"] is not None:
+            # Count the first confirmation per contiguous release. Neither the
+            # hypothetical ready TCP nor this retrospective bound feeds the fit.
+            reported = True
+            goal = motion.tcp + (np.asarray(p["target"])-motion.face)
+            left = p["time_left_ms"]
+            confirmations.append(dict(
+                line=rows.line_num, track_id=track, decision_ms=(stamp-first)*1000+age,
+                left_ms=left, goal_mm=(1000*goal).tolist(), uncertainty_mm=1000*p["uncertainty_m"],
+                from_separation_ms=(p["contact_s"]-release_start)*1000,
+                followed=arrival_budget(motion.limits, preview["tcp"], goal, left),
+                ready=None if ready is None else arrival_budget(motion.limits, ready, goal, left)))
         ballistic = bool(p.get("ballistic", False))
         if ballistic:
             ballistic_frames += 1
@@ -177,6 +225,7 @@ def replay(run, out=None, *, current_view=False):
                 projected_outside=projected_outside,
                 uncertainty_mm=(min(uncertainties), max(uncertainties)) if uncertainties else None,
                 reach_statuses=reach_statuses, timing_example=timing_example, sim_statuses=sim_statuses,
+                release_cue=release_cue, release_cues=release_cues, confirmations=confirmations,
                 default_limits="workspace" not in pose,
                 statuses=statuses, confirmed=statuses["confirmed"], partial_tail=bool(tail))
 
@@ -187,14 +236,20 @@ def main():
     parser.add_argument("--out", type=Path, help="write per-frame predictions to a new CSV")
     parser.add_argument("--current-view", action="store_true",
                         help="recheck stored XYZ with the current RGB observation bounds")
+    parser.add_argument("--release-cue", action=argparse.BooleanOptionalAction,
+                        help="use the first off-wrist sample after separation (default follows log format)")
+    parser.add_argument("--ready-xz-mm", nargs=2, type=float, metavar=("X", "Z"),
+                        help="also compare a fixed virtual ready TCP in base mm, Y at the recorded TCP")
     args = parser.parse_args()
     try:
-        s = replay(args.run, args.out, current_view=args.current_view)
+        s = replay(args.run, args.out, current_view=args.current_view,
+                   release_cue=args.release_cue, ready_xz_mm=args.ready_xz_mm)
     except (OSError, ValueError, csv.Error, cv2.error) as exc:
         parser.error(str(exc))
     if s["partial_tail"]:
         print("Skipped the final unterminated CSV line.")
     print(f"Replay | {s['frames']} frames at {s['fps']:.2f} FPS")
+    print(f"Release cue {'on' if s['release_cue'] else 'off'} | {s['release_cues']} samples reused")
     print("Recorded p50/p95 (ms) | processing %.1f/%.1f  exposure to decision %.1f/%.1f"
           % (*s["processing_ms"], *s["age_ms"]))
     print(f"Frames | held {s['held']}  XYZ {s['xyz_frames']}  ID {s['id_frames']} "
@@ -218,7 +273,7 @@ def main():
     print("STEP 6 simulated timing |", "  ".join(f"{k} {v}" for k, v in s["reach_statuses"].most_common()))
     example = s["timing_example"]
     if example:
-        print(f"First confirmed at {example['elapsed_s']:.3f} s | from start {example['reach_status']} | "
+        print(f"First confirmed exposure at {example['elapsed_s']:.3f} s | from start {example['reach_status']} | "
               f"{1000*example['move_m']:.1f} mm move  {1000*example['reachable_m']:.1f} mm reachable  "
               f"{example['required_ms']:.1f} ms required including reserve  {example['time_left_ms']:.1f} ms left")
     print("STEP 7 simulated TCP motion |", "  ".join(f"{k} {v}" for k, v in s["sim_statuses"].most_common()))
@@ -226,6 +281,25 @@ def main():
         m = example["motion"]
         print(f"At first confirmation | from simulated TCP {m['status']} | "
               f"{m['required_ms']:.1f} ms required including reserve  {m['time_left_ms']:.1f} ms left")
+    for event in s["confirmations"]:
+        print(f"SIM first confirmation | ID {event['track_id']} line {event['line']} | "
+              f"decision +{event['decision_ms']:.1f} ms | {event['left_ms']:.1f} ms left | "
+              f"TCP goal {np.round(event['goal_mm'], 1)} mm | uncertainty {event['uncertainty_mm']:.1f} mm")
+        print(f"  Retrospective time from first separation exposure to predicted contact "
+              f"{event['from_separation_ms']:.1f} ms")
+        for label, budget in (("Simulated TCP", event["followed"]),
+                              (f"Fixed X/Z {args.ready_xz_mm} mm", event["ready"])):
+            if budget is None:
+                continue
+            if budget["closer_mm"] is None:
+                detail = "reserve exceeds time left"
+            elif budget["xz_radius_mm"] is None:
+                detail = "no feasible X/Z at this ready Y"
+            else:
+                detail = (f"minimum 3D distance reduction {budget['closer_mm']:.1f} mm | "
+                          f"ready X/Z radius {budget['xz_radius_mm']:.1f} mm")
+            print(f"  {label} | {budget['distance_mm']:.1f} mm in {budget['required_ms']:.1f} ms | "
+                  f"margin {budget['margin_ms']:+.1f} ms | {detail}")
     if args.out:
         print(f"Predictions written to {args.out}")
 
