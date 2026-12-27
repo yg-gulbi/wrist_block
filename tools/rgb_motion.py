@@ -86,7 +86,7 @@ class MotionPreview(ContactPlane):
         if len(self.held) < self.held.maxlen:
             return self._result("held", "acquiring")
         self.cancelled = False
-        goal = np.median([p for _, p in self.held], axis=0)
+        goal = self._held_goal()
         delta = goal-self.position
         # Reduce speed near the goal. Limit the vector norm, not just each component.
         wanted = np.zeros(3) if np.linalg.norm(delta) <= DEADBAND else limited(5.*delta, self.speed)
@@ -97,6 +97,9 @@ class MotionPreview(ContactPlane):
         self.position = candidate
         status = "following" if np.linalg.norm(self.velocity) > 1e-9 else "holding"
         return self._result("held", status, goal)
+
+    def _held_goal(self):
+        return np.median([p for _, p in self.held], axis=0)
 
     def _intercept(self, fit, now):
         self.held.clear()
@@ -125,6 +128,10 @@ class MotionPreview(ContactPlane):
         left = min(1000*(contact-now), budget)
         if not isfinite(left) or left <= 0:
             return self._stop("expired", "flight")
+        return self._crossing(goal, fit, now, left)
+
+    def _crossing(self, goal, fit, now, left):
+        contact = fit["contact_s"]
         # STEP 6 compares against the stationary reference. Recompute the same
         # quintic and reserve from the TCP reached by STEP 7-1, once per throw.
         if self.path is None:

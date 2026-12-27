@@ -115,6 +115,19 @@ class RGBView(unittest.TestCase):
         self.assertNotIn("Hold it still", text)
         self.assertNotIn("ms left", text)
 
+    def test_pad_preview_marks_early_contact_and_hides_it_on_timeout(self):
+        block = dict(standby_x_mm=None, early_x_m=.215, early_z_m=.396, early_left_ms=293.8)
+        self.result.update(state="separated", apple=(200, 180, 225, 205, .98),
+                           source="NanoTrack", prediction=dict(status="collecting", samples=4),
+                           motion=dict(MOTION, status="released", block=block))
+        text = " ".join(label[0] for label in self.render()[1])
+        for value in ("PAD", "EARLY ONLY", "215", "396", "294 ms"):
+            self.assertIn(value, text)
+        self.result["prediction"] = dict(status="stale")
+        text = " ".join(label[0] for label in self.render()[1])
+        for value in ("EARLY ONLY", "215", "396", "294 ms"):
+            self.assertNotIn(value, text)
+
     def test_contact_in_base_mm_and_outside_tcp_warning(self):
         self.result.update(state="flight", apple=(200, 180, 225, 205, .98), source="YOLO",
                            xyz=[.20, .60, .35], in_view=True)

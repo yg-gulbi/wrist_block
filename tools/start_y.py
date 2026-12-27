@@ -358,6 +358,15 @@ def validate_follow(args):
     follow = getattr(args, "follow_held", False) is True
     block = getattr(args, "block", False) is True
     center = getattr(args, "center_held", False) is True
+    pad = getattr(args, "preview_pad_mm", None)
+    if pad is None and getattr(args, "standby_xz_mm", None) is not None:
+        raise ValueError("--standby-xz-mm requires --preview-pad-mm")
+    if pad is not None:
+        if not np.isfinite(pad) or pad <= 0:
+            raise ValueError("--preview-pad-mm requires a finite positive radius in mm")
+        if (not (args.observe or args.move_from_home) or args.depth_only
+                or follow or block or center or getattr(args, "smooth", None) is not None):
+            raise ValueError("--preview-pad-mm requires stationary RGB --observe or --move-from-home")
     if center and (follow or block):
         raise ValueError("--center-held cannot be combined with --follow-held or --block")
     if block and not follow:
@@ -376,6 +385,16 @@ def run(args):
     follow, block, center = validate_follow(args)
     live = follow or center
     table, target = load_setup(ROOT / "config/start_y.yml")
+    preview = {}
+    if getattr(args, "preview_pad_mm", None) is not None:
+        preview["preview_pad_mm"] = args.preview_pad_mm
+        standby = getattr(args, "standby_xz_mm", None)
+        if standby is not None:
+            x, z = standby
+            if not (np.isfinite(standby).all() and table.x_min_m <= x*.001 <= table.x_max_m
+                    and z*.001 >= table.z_min_m):
+                raise ValueError("--standby-xz-mm must be finite and inside the TCP workspace")
+            preview["standby_xz_mm"] = standby
     arm = Arm(args.urdf)
     runs = ROOT / "runs"
     runs.mkdir(exist_ok=True)
@@ -482,7 +501,7 @@ def run(args):
         if follow:
             return observe_live(models, measured, out, arm, block=block)
         if rgb:
-            return observe(models, measured, out, args.headless, args.seconds)
+            return observe(models, measured, out, args.headless, args.seconds, **preview)
     finally:
         rclpy.try_shutdown()
     print("STEP 1–3 | Keep the scene empty until 'Background captured'.", flush=True)
@@ -515,6 +534,10 @@ def main():
                         help="Also enable PHYSICAL blocking after release. Requires --follow-held")
     parser.add_argument("--headless", action="store_true", help="no observation window")
     parser.add_argument("--depth-only", action="store_true", help="legacy C++ STEP 1–3 with empty background")
+    parser.add_argument("--preview-pad-mm", type=float, metavar="RADIUS",
+                        help="stationary RGB simulation with a circular pad of this radius in mm")
+    parser.add_argument("--standby-xz-mm", nargs=2, type=float, metavar=("X", "Z"),
+                        help="virtual standby TCP in base mm during HELD. Requires --preview-pad-mm")
     parser.add_argument("--model-dir", type=Path, help="directory containing the trusted fruit best.pt")
     parser.add_argument("--seconds", type=float, help="limit stationary RGB --observe time in seconds")
     parser.add_argument("--handeye", type=Path, default=os.getenv("HAND_EYE") or None,

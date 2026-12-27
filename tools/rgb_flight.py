@@ -20,6 +20,7 @@ MAX_DEPTH_GAP_S = .110  # Two missing frames plus the returning sample at ~30 Hz
 DEPTH_SIGMA_M = .006   # Initial noise assumption for the return check, not calibrated accuracy.
 MIN_SPAN_S = .100
 FIT_COUNT = 6
+MAX_UNCERTAINTY_M = .023
 TIMING_FIELDS = ("reach_status", "move_m", "required_ms", "time_left_ms",
                  "reachable_m", "speed_mps", "gap_frames")
 
@@ -225,11 +226,40 @@ class FlightPredictor(ContactPlane):
                     and self.samples[0][0] < self.return_stamp):
                 break
             self.samples.popleft()
-        start, first = self.samples[0]
+        start = self.samples[0][0]
         if len(self.samples) < FIT_COUNT or stamp_s-start < MIN_SPAN_S:
             return self._result("collecting")
+
+        projection, details = self.project_samples()
+        if projection is None:
+            return self._result(**details)
+        target, contact = projection
+        uncertainty = details["uncertainty_m"]
+        remaining = (contact-stamp_s)*1000-age_ms
+        if remaining <= 0:
+            return self._result("late", time_left_ms=remaining, crossing_s=contact, **details)
+        if not isfinite(uncertainty) or uncertainty > MAX_UNCERTAINTY_M:
+            return self._result("uncertain", **details)
+        same = (self.previous is not None and np.linalg.norm(self.previous[0]-target) < .012
+                and abs(self.previous[1]-contact) < .005)
+        self.stable = self.stable+1 if same else 1
+        self.previous = target, contact
+        # Fixed orientation: TCP translation equals pad-centre translation.
+        distance = float(np.linalg.norm(target-self.face))
+        details.update(crossing_s=contact, move_m=distance,
+                       required_ms=1000*(self.limits.move_time(distance)+self.limits.reserve_s))
+        status = "confirming"
+        if self.stable >= 3:
+            status = "confirmed" if details["inside_tcp"] else "outside_tcp"
+            details.update(target=target.tolist(), contact_s=contact)
+        return self.finish(self._result(status, **details), stamp_s, age_ms)
+
+    def project_samples(self):
+        """Project measured points without modifying the sample window or confirmation state."""
+        start, first = self.samples[0]
+        stamp_s, p = self.samples[-1]
         if (first-p) @ self.normal <= MIN_APPROACH*(stamp_s-start):
-            return self._result("slow")
+            return None, dict(status="slow")
 
         # Fit vertical curvature independently of the fixed gravity assumption.
         t = np.array([s-stamp_s for s, _ in self.samples])
@@ -238,10 +268,10 @@ class FlightPredictor(ContactPlane):
         q = centered**2
         q -= q.mean() + centered*((q @ centered)/(centered @ centered))
         if q @ q < 1e-14:
-            return self._result("discontinuity")
+            return None, dict(status="discontinuity")
         az = float(2 * (q @ (points[:, 2]-p[2])) / (q @ q))
         if abs(az-GRAVITY[2]) > 5.:
-            return self._result("non_ballistic", az_mps2=az)
+            return None, dict(status="non_ballistic", az_mps2=az)
 
         # Fit the velocity at the latest exposure. All three axes share the same times.
         f, h = factors(t, self.drag)
@@ -258,17 +288,17 @@ class FlightPredictor(ContactPlane):
                        speed_mps=float(np.linalg.norm(velocity)))
         speed = float(velocity @ self.normal)
         if rms > .012 or details["speed_mps"] > 12 or speed >= -MIN_APPROACH:
-            return self._result("uncertain", **details)
+            return None, dict(status="uncertain", **details)
         details["ballistic"] = True
         delay = intersection((p0-self.face) @ self.normal-self.radius, speed,
                              GRAVITY @ self.normal, self.drag)
         if delay is None:
-            return self._result("no_intercept", **details)
+            return None, dict(status="no_intercept", **details)
         f1, h1 = factors(delay, self.drag)
         v1 = velocity*exp(-self.drag*delay) + GRAVITY*f1
         approach = -v1 @ self.normal
         if approach <= MIN_APPROACH:
-            return self._result("no_intercept", **details)
+            return None, dict(status="no_intercept", **details)
         target = p0 + velocity*f1 + GRAVITY*h1 - self.radius*self.normal
         # Map pad translation back to TCP coordinates before checking the table.
         details["inside_tcp"] = bool(self.table.contains(self.tcp + (target-self.face)))
@@ -276,25 +306,7 @@ class FlightPredictor(ContactPlane):
         sigma = max(.0015, sqrt(rss/(n-2)))
         uncertainty = float(sigma*gain*np.linalg.norm(v1)/approach)
         details["uncertainty_m"] = uncertainty
-        contact = float(stamp_s+delay)
-        remaining = (contact-stamp_s)*1000-age_ms
-        if remaining <= 0:
-            return self._result("late", time_left_ms=remaining, crossing_s=contact, **details)
-        if not isfinite(uncertainty) or uncertainty > .023:
-            return self._result("uncertain", **details)
-        same = (self.previous is not None and np.linalg.norm(self.previous[0]-target) < .012
-                and abs(self.previous[1]-contact) < .005)
-        self.stable = self.stable+1 if same else 1
-        self.previous = target, contact
-        # Fixed orientation: TCP translation equals pad-centre translation.
-        distance = float(np.linalg.norm(target-self.face))
-        details.update(crossing_s=contact, move_m=distance,
-                       required_ms=1000*(self.limits.move_time(distance)+self.limits.reserve_s))
-        status = "confirming"
-        if self.stable >= 3:
-            status = "confirmed" if details["inside_tcp"] else "outside_tcp"
-            details.update(target=target.tolist(), contact_s=contact)
-        return self.finish(self._result(status, **details), stamp_s, age_ms)
+        return (target, float(stamp_s+delay)), details
 
 
 class PreviewPredictor(FlightPredictor):

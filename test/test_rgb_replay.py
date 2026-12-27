@@ -298,6 +298,41 @@ class TestReplay(unittest.TestCase):
         self.assertEqual(rows[2]["sim_phase"], "rest")
         self.assertEqual(rows[0]["move_m"], "")
 
+    def test_pad_log_options_and_corrupt_dimensions(self):
+        for options in (dict(standby_xz_mm=[200., 300.]), dict(preview_pad_mm=0.),
+                        dict(preview_pad_mm=60., no_preview_pad=True),
+                        dict(preview_pad_mm=60., standby_xz_mm=[600., 350.])):
+            with self.assertRaises(ValueError):
+                rgb_replay.replay(self.run_dir, self.out, **options)
+        self.log.write_text(HEADER.strip() + ",preview_pad_mm,standby_x_mm,standby_z_mm\n"
+                            + HELD.strip() + ",60,230,\n")
+        with self.assertRaises(ValueError):
+            rgb_replay.replay(self.run_dir, self.out)
+        self.assertFalse(self.out.exists())
+        self.assertIsNone(rgb_replay.replay(self.run_dir, no_preview_pad=True)["preview_pad_mm"])
+
+    def test_pad_arrival_does_not_hide_later_loss_of_confirmation(self):
+        with self.log.open("w", newline="") as f:
+            f.write(HEADER)
+            writer = csv.writer(f)
+            for i in range(11):
+                t = i/30
+                x = .25 if i < 9 else .30
+                writer.writerow([10+t, "separated", x, 1.2-2.4*t, .35+4.905*t*(.4-t),
+                                 3, 0, 1, "NanoTrack", 1, 50])
+        event, = rgb_replay.replay(self.run_dir, self.out, preview_pad_mm=60.)["confirmations"]
+        self.assertEqual(event["trace"], [(9, "arrived"), (11, "cancelled")])
+        with self.out.open() as f:
+            rows = list(csv.DictReader(f))
+        self.assertTrue(all(not row["early_left_ms"] for row in rows[7:]))
+        # Losing the track ends the release itself. Retain that final transition.
+        lines = self.log.read_text().splitlines()[:10]
+        for row, reason in (("10.30,coasting,,,,3,,1,,,50", "coasting"),
+                            ("10.30,separated,.25,.45,.35,3,0,2,YOLO,1,50", "track_changed")):
+            self.log.write_text("\n".join([*lines, row]) + "\n")
+            event, = rgb_replay.replay(self.run_dir, preview_pad_mm=60.)["confirmations"]
+            self.assertEqual(event["trace"], [(9, "arrived"), (11, reason)])
+
     def test_reject_overwrite_and_corrupt_complete_rows(self):
         original = self.log.read_bytes()
         with self.assertRaises(FileExistsError):

@@ -168,6 +168,9 @@ def _motion(motion, *, live=False):
         if timing:
             timing += " ms"
     label = f"7   {status.replace('_', ' ').upper()}" + ("" if live else " (SIM)")
+    if not live and "block" in motion:
+        mode = "STANDBY" if phase == "held" and motion["block"]["standby_x_mm"] is not None else "PAD"
+        label = f"7   {mode} {status.replace('_', ' ').upper()} (SIM)"
     return label, position, timing, _PERSON if active else _CANDIDATE
 
 
@@ -293,6 +296,11 @@ def draw(bgr, result, age_ms, processing_ms):
         text(round(start + i * slot), row, value, fg, limit=slot - pad)
     if show_contact:
         detail, fg = _contact(state, prediction)
+        block = motion.get("block", {}) if live is None and motion else {}
+        if block.get("early_left_ms") is not None and prediction.get("status") in ("collecting", "confirming"):
+            detail = (f"EARLY ONLY   X {1000*block['early_x_m']:.0f}   Z {1000*block['early_z_m']:.0f} mm"
+                      f"   {block['early_left_ms']:.0f} ms")
+            fg = _CANDIDATE
         y = h - footer + row
         end = text(w - pad, y, detail, fg, .46, right=True, limit=.60 * w)
         text(pad, y, "5   TCP plane contact estimate", size=.46, limit=end - 2 * pad)

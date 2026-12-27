@@ -8,6 +8,7 @@ from time import monotonic, perf_counter
 import cv2
 import numpy as np
 
+from block_preview import BLOCK_FIELDS, BlockPreview
 from rgb_input import Inputs
 from rgb_flight import PreviewPredictor, MAX_AGE_MS, TIMING_FIELDS
 from rgb_motion import MOTION_FIELDS, MotionPreview, motion_values
@@ -64,7 +65,8 @@ def decision(stamp_ns, result, processing, age, dropped):
     return (*measurement_row(stamp_ns, result, processing, age, dropped),
             *(result["prediction"][key] for key in TIMING_FIELDS),
             *motion_values(result["motion"]).values(),
-            int(result["prediction"].get("release_cue_used", False)))
+            int(result["prediction"].get("release_cue_used", False)),
+            *result["motion"].get("block", {}).values())
 
 
 def report_motion(motion, elapsed, track_id):
@@ -73,6 +75,8 @@ def report_motion(motion, elapsed, track_id):
     timing = ""
     if motion["required_ms"] is not None:
         timing = f" | need {motion['required_ms']:.1f} ms, left {motion['time_left_ms']:.1f} ms"
+    if motion.get("block_move_m") is not None:
+        timing += f" | pad move {1000*motion['block_move_m']:.1f} mm, margin {motion['block_margin_ms']:+.1f} ms"
     print(f"STEP {step} | SIM {motion['status']} | {elapsed:.3f}s ID {track_id} "
           f"| virtual TCP {tcp} mm{timing}", flush=True)
 
@@ -97,7 +101,7 @@ def percentiles(values):
     return {"p50": round(float(p50), 3), "p95": round(float(p95), 3)}
 
 
-def observe(models, measured, out, headless=False, seconds=None):
+def observe(models, measured, out, headless=False, seconds=None, *, preview_pad_mm=None, standby_xz_mm=None):
     """Run with an initialized rclpy context. Its owner handles shutdown."""
     import rclpy
     from rclpy.executors import ExternalShutdownException
@@ -106,7 +110,11 @@ def observe(models, measured, out, headless=False, seconds=None):
     data.mkdir(parents=True)
     tracker = AppleTracker(models, measured)
     predictor = PreviewPredictor(measured)
-    preview = MotionPreview(measured)
+    pad = preview_pad_mm is not None
+    if not pad and standby_xz_mm is not None:
+        raise ValueError("--standby-xz-mm requires --preview-pad-mm")
+    preview = BlockPreview(measured, predictor, preview_pad_mm, standby_xz_mm) if pad else MotionPreview(measured)
+    early_frames = 0
     statuses, reach_statuses, sim_statuses = Counter(), Counter(), Counter()
     release_cues = 0
     last_prediction = last_motion = None
@@ -144,6 +152,10 @@ def observe(models, measured, out, headless=False, seconds=None):
         print(f"STEP 7 | SIM ONLY | 7-1 held X/Z up to {1000*preview.speed:g} mm/s, Y fixed. "
               "7-2 move the virtual TCP to a confirmed contact if time permits. "
               "The physical arm must stay stationary.", flush=True)
+        if pad:
+            held = f"standby X/Z {standby_xz_mm} mm" if standby_xz_mm else "follow hand"
+            print(f"SIM BLOCK | pad radius {preview_pad_mm:g} mm | HELD {held} | "
+                  "early estimates for display only", flush=True)
         if not headless:
             cv2.namedWindow(WINDOW, cv2.WINDOW_NORMAL)
             window_open = True
@@ -154,7 +166,7 @@ def observe(models, measured, out, headless=False, seconds=None):
         inputs = Inputs(node, measured["joint_reference"])
         with (data / "decisions.csv").open("x", newline="", buffering=1) as file:
             log = csv.writer(file)
-            log.writerow(FIELDS)
+            log.writerow([*FIELDS, *BLOCK_FIELDS] if pad else FIELDS)
             while rclpy.ok():
                 rclpy.spin_once(node, timeout_sec=.02)
                 frame = inputs.take()
@@ -194,6 +206,9 @@ def observe(models, measured, out, headless=False, seconds=None):
                 fit = predictor.finish(fit, stamp_s, age)
                 release_cues += fit.get("release_cue_used", False)
                 motion = preview.update(stamp_s, result, fit, age)
+                early_left = motion.get("block", {}).get("early_left_ms")
+                if early_left is not None:
+                    early_frames += 1
                 sim_statuses[motion["status"]] += 1
                 status = fit["status"]
                 statuses[status] += 1
@@ -227,7 +242,7 @@ def observe(models, measured, out, headless=False, seconds=None):
                 last_prediction = current
                 sim_key = (motion["status"], result["track_id"])
                 active = ("following", "holding", "intercepting", "arrived")
-                if sim_key != last_motion and (motion["status"] in (*active, "too_late", "cancelled")
+                if sim_key != last_motion and (motion["status"] in (*active, "too_late", "cancelled", "pad_too_small")
                                                or (last_motion and last_motion[0] in active)):
                     report_motion(motion, elapsed, result["track_id"])
                 last_motion = sim_key
@@ -244,6 +259,8 @@ def observe(models, measured, out, headless=False, seconds=None):
                     display_until = MAX_AGE_MS if motion["goal"] is not None else None
                     if fit["required_ms"] is not None:
                         display_until = min(MAX_AGE_MS, age+fit["time_left_ms"])
+                    elif early_left is not None:
+                        display_until = min(MAX_AGE_MS, age+early_left)
                     if not show(bgr, view, age, ms):
                         break
                 if seconds is not None and elapsed >= seconds:
@@ -258,6 +275,8 @@ def observe(models, measured, out, headless=False, seconds=None):
                        dropped=inputs.dropped if inputs else 0,
                        fps=round((frames - 1) / elapsed, 2) if elapsed else None,
                        processing_ms=percentiles(processing), age_ms=percentiles(ages))
+        if pad:
+            summary.update(preview_pad_mm=preview_pad_mm, standby_xz_mm=standby_xz_mm, early_frames=early_frames)
         (data / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print("RGB summary", json.dumps(summary), flush=True)
         if window_open:

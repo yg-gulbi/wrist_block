@@ -204,6 +204,47 @@ class TestRGBObserve(unittest.TestCase):
                 for key in observer.MOTION_FIELDS:
                     self.assertEqual(x[key], y[key], key)
 
+    def test_pad_observation_and_replay_agree_without_moving_before_confirmation(self):
+        scene = geometry()
+        scene["T_base_tcp"][0, 3] = .30
+        scene["object"]["drag_per_s"] = 0.
+        write_yaml(self.out / "pose.yml", scene)
+        ticks = iter(range(16))
+
+        def frame():
+            stamp = START + round(next(ticks)*1e9/30)
+            self.node.get_clock.return_value.now.return_value.nanoseconds = stamp + 50_000_000
+            return stamp, None, None, None
+
+        self.inputs.take.side_effect = frame
+        samples = [HELD]*3
+        for i in range(13):
+            dt = i/30 - .45
+            samples.append(dict(HELD, state="separated", at_hand=False, source="NanoTrack",
+                                xyz=[.358, .27 - 3*dt, .55 - 2.2*dt - 4.905*dt**2]))
+        self.tracker.update.side_effect = samples
+        summary = self.run_loop(headless=True, seconds=.49, preview_pad_mm=60., standby_xz_mm=[300., 550.])
+        self.node.create_publisher.assert_not_called()
+        self.node.create_client.assert_not_called()
+        self.assertGreater(summary["early_frames"], 0)
+        self.assertGreater(summary["sim_statuses"]["arrived"], 0)
+        output = self.out / "replay.csv"
+        saved = replay(self.out, output)
+        for key in ("preview_pad_mm", "standby_xz_mm", "early_frames", "sim_statuses"):
+            self.assertEqual(summary[key], saved[key])
+        with (self.data / "decisions.csv").open() as a, output.open() as b:
+            for x, y in zip(csv.DictReader(a), csv.DictReader(b), strict=True):
+                for key in observer.MOTION_FIELDS + observer.BLOCK_FIELDS:
+                    self.assertEqual(x[key], y[key], key)
+                if x["early_left_ms"]:
+                    self.assertEqual(x["sim_status"], "released")
+                    self.assertEqual(x["sim_goal_X_m"], "")
+        event, = saved["confirmations"]
+        self.assertEqual(event["early"]["samples"], 4)
+        self.assertGreater(event["block"]["block_margin_ms"], 0.)
+        self.assertLess(event["followed"]["margin_ms"], 0.)
+        self.assertGreater(replay(self.out, no_preview_pad=True)["sim_statuses"]["too_late"], 0)
+
     def test_release_cue_earns_one_frame_in_stationary_observation_and_replay(self):
         scene = geometry()
         scene["T_base_tcp"][0, 3] = .30
