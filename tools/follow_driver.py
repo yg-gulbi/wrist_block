@@ -10,6 +10,7 @@ import numpy as np
 
 from calibrate import numeric, tcp_pose
 from prepare import rotation_error
+from tcp_timing import BlockProfile
 
 
 SPEED_MM_S, ACCEL_MM_S2 = 20., 100.
@@ -126,7 +127,7 @@ class FollowDriver:
         reply = self._call("Ikin", pos=pose.tolist(), sol_space=int(solution), ref=0)
         return np.deg2rad(numeric(reply.conv_posj, (6,), "controller IK"))
 
-    def move(self, posx, *, block=False):
+    def move(self, posx, *, block=False, profile=None):
         """Submit one already checked absolute base-frame segment, without blending."""
         if "MoveLine" not in self.clients:
             raise RuntimeError("Read-only follow service")
@@ -136,6 +137,13 @@ class FollowDriver:
                 raise RuntimeError(f"Missing stop or feedback service {ENDPOINTS[key]}")
         speed, accel = ((BLOCK_SPEED_MM_S, BLOCK_ACCEL_MM_S2) if block is True
                         else (SPEED_MM_S, ACCEL_MM_S2))
+        if profile is not None:
+            if (block is not True or not isinstance(profile, BlockProfile)
+                    or not 0. < profile.speed_mm_s <= BLOCK_SPEED_MM_S
+                    or not 0. < profile.accel_mm_s2 <= BLOCK_ACCEL_MM_S2
+                    or not 0. < profile.duration_s <= 1.):
+                raise ValueError("Invalid TCP block profile")
+            speed, accel = profile.speed_mm_s, profile.accel_mm_s2
         self._call("MoveLine", pos=pose.tolist(), vel=[speed, 5.],
                    acc=[accel, 20.], time=0., radius=0., ref=0, mode=0,
                    blend_type=0, sync_type=1)

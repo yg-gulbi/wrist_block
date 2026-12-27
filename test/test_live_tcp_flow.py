@@ -4,6 +4,7 @@ import csv
 import json
 import unittest
 from unittest.mock import Mock, patch
+from threading import Event
 
 import numpy as np
 
@@ -49,7 +50,8 @@ class TestLiveTCPFlow(unittest.TestCase):
         seq = iter(samples)
         self.projections = []
 
-        def detect(t, bgr, depth, k):
+        def detect(t, bgr, depth, k, *, pose=None):
+            self.latest_pose = pose
             search = live.AppleTracker.call_args.kwargs["search"]
             row = dict(next(seq))
             uv = search.project(t, row["track_id"], h.tracker.base_color,
@@ -134,6 +136,12 @@ class TestLiveTCPFlow(unittest.TestCase):
         self.assertEqual(self.summary["ready_count"], 1)
         self.assertEqual(self.summary["last_stop"], "aligned")
         self.assertEqual(self.summary["dispatch_count"], 1)
+        profile, = self.robot.profiles
+        self.assertLessEqual(profile.speed_mm_s, 50.)
+        self.assertAlmostEqual(float(rows[18]["block_speed_mm_s"]), profile.speed_mm_s)
+        self.assertAlmostEqual(float(rows[18]["block_accel_mm_s2"]), profile.accel_mm_s2)
+        self.assertAlmostEqual(self.summary["last_dispatch"]["plan_ms"], profile.duration_s*1000)
+        self.assertEqual(rows[19]["block_plan_ms"], "")
         (target, blocking), = self.robot.moves
         self.assertTrue(blocking)
         np.testing.assert_allclose(target, POS + [2., 0., 0., 0., 0., 0.], atol=.001)
@@ -238,4 +246,74 @@ class TestLiveTCPFlow(unittest.TestCase):
         self.assertTrue(all(r["live_armed"] == "0" and r["auto_wait"] == "0" for r in rows[7:]))
         self.assertEqual(self.summary["last_stop"], "stopped")
         self.assertEqual(self.summary["held_recoveries"], 0)
+        self.assertFalse(self.robot.moves)
+
+    def test_initial_retry_counts_readiness_once_then_can_block(self):
+        def frame():
+            frame = self.h.frame()
+            if self.h.index == 3:
+                self.h.clock.now.return_value.nanoseconds += 49_000_000
+            return frame
+
+        self.h.inputs.take.side_effect = frame
+        samples = [fixtures.HELD]*9 + self.arc(start_index=9)
+        rows = self.loop(samples, [-1]*len(samples), auto=True)
+        self.assertTrue(live.AppleTracker.call_args.kwargs["batch_search"])
+        self.assertEqual([r["live_status"] for r in rows[:9]],
+                         ["acquiring"]*2+["rechecking"]*6+["holding"])
+        self.assertTrue(all(r["live_armed"] == "0" for r in rows[2:8]))
+        self.assertEqual(self.summary["ready_count"], 1)
+        self.assertEqual(self.summary["initial_recoveries"], 1)
+        self.assertEqual(self.summary["held_recoveries"], 0)
+        self.assertEqual(self.summary["arming_attempts"], 1)
+        self.assertEqual(self.summary["dispatch_count"], 1)
+        self.assertEqual(self.summary["last_stop"], "aligned")
+
+    def test_pose_overlaps_camera_query_and_belongs_to_this_frame(self):
+        self.h.tracker.detached = False
+        self.h.model = Mock()
+        started, camera = Event(), Event()
+        original = LiveFollow.camera
+        def pose(bgr):
+            started.set()
+            self.assertTrue(camera.wait(1.))
+            return (bgr, [])
+        def fk(control, stamp):
+            self.assertTrue(started.wait(1.))
+            camera.set()
+            return original(control, stamp)
+        self.h.model.pose.side_effect = pose
+        with patch.object(LiveFollow, "camera", fk):
+            rows = self.loop([dict(fixtures.HELD, search_batches=2)], [-1], auto=True)
+        self.assertIs(self.latest_pose[0], self.h.tracker.update.call_args.args[1])
+        self.assertEqual(rows[0]["search_batches"], "2")
+        self.assertEqual(self.summary["search_batches"], 2)
+        self.assertEqual(self.summary["same_frame_fk"], 1)
+        self.assertFalse(self.robot.moves)
+
+    def test_pose_failure_cannot_send_a_move(self):
+        self.h.tracker.detached = False
+        self.h.model = Mock()
+        self.h.model.pose.side_effect = RuntimeError("pose failure")
+        with self.assertRaisesRegex(RuntimeError, "pose failure"):
+            self.loop([fixtures.HELD], [-1], auto=True)
+        self.assertTrue(self.control.guard.closed)
+        self.assertFalse(self.robot.moves)
+
+    def test_no_automatic_restart_or_queued_key_after_rgbd_outage(self):
+        def receive():
+            if self.h.index == 6:
+                self.h.index += 32
+                raise live.StreamPause("RGB-D timeout")
+            return self.h.frame()
+
+        self.h.inputs.take.side_effect = receive
+        samples = [fixtures.HELD]*14 + self.arc()
+        keys = [-1]*7 + [ord("r")] + [-1]*(len(samples)-7)
+        rows = self.loop(samples, keys, auto=True)
+        self.assertEqual(rows[5]["live_status"], "holding")
+        self.assertTrue(all(r["auto_wait"] == r["live_armed"] == "0" for r in rows[6:]))
+        self.assertEqual(self.summary["arming_attempts"], 1)
+        self.assertEqual(len(self.summary["rgbd_gaps"]), 1)
+        self.assertIsNotNone(self.summary["rgbd_gaps"][0]["resumed_ns"])
         self.assertFalse(self.robot.moves)

@@ -91,3 +91,17 @@
 | `tools/tcp_standby.py` | 대기 위치에 따른 실제 차단 시간 비교 없음 | 저장한 현재 자세, 손 위치와 이전 예측점을 비교한다. 실기 대기 이동을 추가하지 않았다. |
 
 함께 옮길 시험은 `test/test_live_tcp.py`, `test/test_live_tcp_flow.py`, `test/test_rgb_view.py`, `test/test_tcp_input.py`, `test/test_tcp_display.py`, `test/test_tcp_search.py`, `test/test_tcp_standby.py`다. [B1~B4 근거](../parts/flight/flight.md#2026-12-27-tcp-자동-차단의-지연과-추적-연속성)에서 모의 이동 1회, 보관 실측 명령 0회, 직전 재생 준비 회복 1회를 확인했다. 고정 Y·손목과 10 mm 이동 제한은 유지했다. 실제 지연과 차단 성공 여부는 현장 검증이 필요하다. 별도 작업 중인 홈 복귀·중앙 정렬 변경은 제외했다.
+
+## 2026-12-27 초기 인식과 가변 속도 차단
+
+기준 `129a603`. 현장 `step123-ff258pe3`에서 준비 도중 103.87 ms 지연으로 첫 시도가 끝났다. 자동 TCP 차단의 준비 복구, 영상 처리와 접촉 전 정지 판단을 변경했다.
+
+| 함께 옮길 경로 | 변경 전 | 변경 후와 이유 |
+|---|---|---|
+| `tools/rgb_models.py`, `tools/rgb_track.py` | 사람마다 광역·확대 모델을 개별 호출 | `batch_search=True`에서 동일 단계 손 영역을 일괄 추론하고 후보가 불가능한 빨강 8화소 미만 영역을 생략한다. |
+| `tools/live_observe.py`, `tools/rgb_view.py` | 자세와 카메라 FK 직렬 처리, 재확인 횟수만 표시 | 같은 영상에 병렬 처리, 6장 진행 수, 최초 회복·단절·전송 기록, 자동 모드 CSV에 호출·FK·속도·가속도·이동·관측 시간 열 추가. 기존 ROS 서비스 형식 유지. |
+| `tools/rgb_input.py`, `tools/tcp_input.py` | 첫 정합 이후에도 영상 1초 공백이면 즉시 종료 | 관절이 신선한 경우에만 정합 시간 초과를 구분한다. 해제 후 최대 4초 더 관측하고 복구 후에는 R이 필요하다. |
+| `tools/live_follow.py` | 첫 6장 중 지연되면 즉시 해제, 동일한 FK 두 번 조회 | 최초 수집도 150 ms 이내 짧은 지연에서 연속성 검사와 새 실측 6장을 요구한다. 2초 기한 유지. 이동 명령이 없고 관절값이 정확히 일치하는 같은 프레임에서만 FK를 재사용한다. |
+| `tools/tcp_timing.py`, `tools/follow_driver.py` | 50 mm/s, 250 mm/s² 고정 요청 | 기존 한도 내에서 거리와 잔여 시간으로 두 값 계산. 재검사 후 단일 직선 전송. 자동 차단 정지 확인 여유를 50 → 100 ms로 바꾸고 계획에 한 프레임을 추가한다. |
+
+`test/test_rgb_batch.py`, `test/test_tcp_acquire.py`, `test/test_tcp_input.py`, `test/test_tcp_timing.py`, `test/test_live_follow.py`, `test/test_live_tcp.py`, `test/test_live_tcp_flow.py`를 함께 옮긴다. [설계 및 S1~S4 검증](../parts/flight/flight.md#2026-12-27-첫-인식과-도착-시간-기반-tcp-차단)에서 원본 준비 해제를 재현하고 새 코드의 모의 준비 완료를 확인했다. 기존 미커밋 홈 복귀와 손목 중앙 정렬 변경은 제외했다. 현장 GPU·카메라 지연, 실제 정지와 공 접촉은 후속 검증 대상이다.

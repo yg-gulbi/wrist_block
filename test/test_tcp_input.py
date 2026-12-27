@@ -12,7 +12,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 from test_rgb_input import MS, T0, header, image, joint
-from tcp_input import Inputs, LatestInputs
+from tcp_input import Inputs, LatestInputs, StreamPause
 
 
 class TestLatestInputs(unittest.TestCase):
@@ -137,7 +137,39 @@ class TestLatestInputs(unittest.TestCase):
                     sensor.take()
             finally:
                 release.set()
-            self.callbacks.put(lambda raw: setattr(raw, "deadline", 0.))
+            self.deliver(lambda raw: setattr(raw, "deadline", 0.))
+            with self.assertRaisesRegex(StreamPause, "last color"):
+                sensor.take()
+            self.assertIsNone(sensor.take())
+            self.wall_ns += 4_001*MS
             sensor._thread.join(timeout=1.)
             with self.assertRaisesRegex(RuntimeError, "timestamp-matched"):
+                sensor.take()
+
+    def test_pause_before_first_frame_is_fatal(self):
+        with self.source as sensor:
+            self.deliver(lambda raw: raw.joint(joint(20*MS)))
+            self.callbacks.put(lambda raw: setattr(raw, "deadline", 0.))
+            sensor._thread.join(timeout=1.)
+            with self.assertRaisesRegex(RuntimeError, "receiver failed: No fresh"):
+                sensor.take()
+
+    def test_recovered_pair_still_requires_disarm_notification(self):
+        with self.source as sensor:
+            self.pair(20*MS)
+            self.deliver(lambda raw: setattr(raw, "deadline", 0.))
+            self.now.nanoseconds = T0+31*MS
+            self.pair(30*MS)
+            with self.assertRaises(StreamPause):
+                sensor.take()
+            self.assertEqual(sensor.take()[0], T0+30*MS)
+            self.assertIsNone(sensor.take())
+
+    def test_bad_joint_is_fatal_even_during_recovery(self):
+        with self.source as sensor:
+            self.pair(20*MS)
+            self.deliver(lambda raw: setattr(raw, "deadline", 0.))
+            self.now.nanoseconds = T0+90*MS
+            sensor._thread.join(timeout=1.)
+            with self.assertRaisesRegex(RuntimeError, "receiver failed: stale_joints"):
                 sensor.take()

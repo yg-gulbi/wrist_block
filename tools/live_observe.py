@@ -1,6 +1,7 @@
 """Explicitly activated physical tracking. Enter only after STEP 0 +Y checks."""
 
 from collections import Counter, deque
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 import csv
 import json
@@ -19,7 +20,7 @@ from rgb_observe import MEASUREMENT_FIELDS, measurement_row, percentiles
 from rgb_track import AppleTracker
 from rgb_view import draw
 from tcp_display import LatestOverlay
-from tcp_input import LatestInputs
+from tcp_input import LatestInputs, StreamPause
 from tcp_search import BallSearch
 
 
@@ -64,8 +65,13 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
     ages = []
     inputs = control = search = overlay = None
     latency = dict(pair=[], queue=[], decision=[])
-    recovered = 0
-    last_contact = None
+    recovered = initial_recoveries = 0
+    first_ready = False
+    search_batches = reused_fk = 0
+    last_contact = last_dispatch = None
+    pose_pool = None
+    stream_gaps = []
+    wait_for_pair = False
     outcome = "closed"
     attempts = ready_count = 0
     last_stop = None
@@ -82,12 +88,16 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 raise RuntimeError("Physical follow requires a system clock")
             if auto_arm_once:
                 inputs = stack.enter_context(LatestInputs(node, measured["joint_reference"]))
+                pose_pool = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="tcp-pose"))
                 overlay = LatestOverlay(draw)
                 stack.callback(overlay.close)
             else:
                 inputs = Inputs(node, measured["joint_reference"], moving=True)
             search = BallSearch(filtered=auto_arm_once) if tcp_only else None
-            tracker = AppleTracker(models, measured, search=search) if tcp_only else AppleTracker(models, measured)
+            if tcp_only:
+                tracker = AppleTracker(models, measured, search=search, batch_search=auto_arm_once)
+            else:
+                tracker = AppleTracker(models, measured)
             predictor = None if center_mode or tcp_only else FlightPredictor(measured)
 
             def now():
@@ -119,7 +129,9 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
             log = csv.writer(stream)
             tcp_columns = ["live_tcp_only", "search_model", "dispatch_count"] if tcp_only else []
             if auto_arm_once:
-                tcp_columns.extend(("pair_age_ms", "queue_ms", "overwritten"))
+                tcp_columns.extend(("pair_age_ms", "queue_ms", "overwritten", "search_batches",
+                                    "same_frame_fk", "block_speed_mm_s", "block_accel_mm_s2", "block_plan_ms",
+                                    "block_feedback_ms"))
             log.writerow(FIELDS + tcp_columns)
             if center_mode:
                 checker_node = rclpy.create_node("wrist_center_checker", enable_rosout=False,
@@ -134,7 +146,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 control = LiveFollow(measured, arm, driver, inputs, now, block=True, tcp_only=True,
                                      throw_transition=auto_arm_once, drain=drain)
                 instructions = ("TCP ONLY | Fixed Y and wrist. No held move. "
-                                "One block <=10 mm at 50 mm/s, 250 mm/s^2, 100 ms reserve.")
+                                "One block <=10 mm, up to 50 mm/s, 250 mm/s^2, 100 ms reserve.")
             else:
                 control = LiveFollow(measured, arm, driver, inputs, now, block=block, drain=drain)
                 instructions = ("Held steps <=4 mm at 20 mm/s. "
@@ -147,7 +159,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                           else "Automatic follow after six stable HELD frames. ")
             if auto_arm_once:
                 activation = ("AUTO ONCE. Six stable HELD frames prepare one throw without R. "
-                              "RECHECKING waits for six fresh frames of the same held object. ")
+                              "RECHECKING waits for six fresh frames of the same held object. "
+                              "Speed and acceleration adapt to the contact deadline within limits. ")
             print("LIVE ARM | +Y rechecked. " + activation +
                   "SPACE stops, R restarts after stop, Q exits. " + instructions, flush=True)
             first = last = previous = None
@@ -170,7 +183,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                     reset = pressed-last_reset > .8
                     last_reset = pressed
                 if key == 32 or reset or (clicks and clicks[0] is None):
-                    restart = reset and not control.armed and not clicks
+                    restart = reset and not control.armed and not clicks and not wait_for_pair
                     control.disarm()
                     if overlay is not None:
                         overlay.invalidate()
@@ -185,7 +198,19 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                     point = clicks.pop()
                     if auto_wait and not control.armed:
                         tracker.select(*point)
-                frame = inputs.take()
+                try:
+                    frame = inputs.take()
+                except StreamPause as exc:
+                    control.disarm("stale")
+                    tracker.reset()
+                    clicks.clear()
+                    auto_wait = False
+                    wait_for_pair = True
+                    last_stop = "rgbd_gap"
+                    stream_gaps.append(dict(at_ns=now(), reason=str(exc), resumed_ns=None))
+                    overlay.invalidate()
+                    print(f"LIVE ARM | {exc} | disarmed, waiting up to 4 s", flush=True)
+                    continue
                 if frame is None:
                     if last is not None and monotonic()-displayed >= .100:
                         live = control.disarm("stale")
@@ -202,11 +227,22 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                         cv2.imshow(WINDOW, draw(bgr, expired, (now()-stamp)*1e-6, ms))
                     continue
                 stamp, bgr, depth, k = frame
+                if wait_for_pair:
+                    stream_gaps[-1]["resumed_ns"] = now()
+                    wait_for_pair = False
+                    print("LIVE ARM | RGB-D resumed. DISARMED. R for a new attempt.", flush=True)
                 if first is None:
                     first = stamp
                 start = perf_counter()
+                # Run pose on this exposure while FK is in flight. Consume
+                # it before the next frame. No queued or borrowed detections.
+                pose_task = (pose_pool.submit(models.pose, bgr)
+                             if pose_pool is not None and not tracker.detached else None)
                 tracker.base_color = control.camera(stamp)
-                result = tracker.update((stamp-first)*1e-9, bgr, depth, k)
+                if pose_task is None:
+                    result = tracker.update((stamp-first)*1e-9, bgr, depth, k)
+                else:
+                    result = tracker.update((stamp-first)*1e-9, bgr, depth, k, pose=pose_task.result())
                 if center_mode:
                     result.update(k=k, image_size=(bgr.shape[1], bgr.shape[0]))
                     fit = IDLE_FIT.copy()
@@ -237,11 +273,16 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                     # new track is lost during the six-frame acquisition.
                     if enable:
                         attempts += 1
+                        first_ready = False
                         auto_wait = False
-                    if live["status"] == "holding" and previous == "acquiring":
-                        ready_count += 1
-                    if live["status"] == "holding" and previous == "rechecking":
-                        recovered += 1
+                    if live["status"] == "holding":
+                        if not first_ready:
+                            ready_count += 1
+                            first_ready = True
+                            if previous == "rechecking":
+                                initial_recoveries += 1
+                        elif previous == "rechecking":
+                            recovered += 1
                     if (was_armed or enable) and not live["armed"]:
                         last_stop = live["status"]
                     live.update(tcp_only=True, auto_arm_once=auto_arm_once, last_stop=last_stop)
@@ -251,13 +292,25 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                     live.update(decision_stage=control.tcp_decision_stage,
                                 decision_age_ms=control.tcp_decision_age_ms,
                                 dispatch_age_ms=control.tcp_dispatch_age_ms)
+                    if live["status"] in ("acquiring", "rechecking"):
+                        live["fresh_points"] = len(control.samples)
                     if live["status"] == "rechecking":
                         live["armed"] = False
+                    profile = control.dispatch_profile
+                    if profile is not None:
+                        last_dispatch = dict(stamp_ns=stamp, speed_mm_s=profile.speed_mm_s,
+                                             accel_mm_s2=profile.accel_mm_s2, plan_ms=profile.duration_s*1000,
+                                             feedback_ms=control.feedback_s*1000,
+                                             need_ms=live["need_ms"], left_ms=live["left_ms"])
+                        print(f"TCP command | {profile.speed_mm_s:.2f} mm/s | "
+                              f"{profile.accel_mm_s2:.2f} mm/s^2 | plan {profile.duration_s*1000:.1f} ms",
+                              flush=True)
                     if fit["status"] == "confirmed":
                         delta = (np.asarray(fit["target"])-live["tcp"])*1000
                         left = fit["remaining_ms"]
                         last_contact = dict(stamp_ns=stamp, dx_mm=float(delta[0]), dz_mm=float(delta[2]),
-                                            remaining_ms=left, reachable_mm=BLOCK.reachable(left*.001)*1000)
+                                            remaining_ms=left,
+                                            reachable_mm=BLOCK.reachable(left*.001-control.feedback_s)*1000)
                         if fit["stable"] == 3:
                             print(f"TCP estimate | offset X {delta[0]:+.1f} Z {delta[2]:+.1f} mm | "
                                   f"{left:.1f} ms left | {live['status']}", flush=True)
@@ -273,7 +326,13 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 stage = live.get("decision_stage")
                 extra = (1, result.get("search_model"), control.dispatch_count) if tcp_only else ()
                 if auto_arm_once:
-                    extra += (round(inputs.pair_age_ms, 3), round(inputs.queue_ms, 3), inputs.overwritten)
+                    calls = result.get("search_batches", 0)
+                    search_batches += calls
+                    reused_fk += int(control.same_frame_fk)
+                    extra += (round(inputs.pair_age_ms, 3), round(inputs.queue_ms, 3), inputs.overwritten,
+                              calls, int(control.same_frame_fk))
+                    extra += ((profile.speed_mm_s, profile.accel_mm_s2, profile.duration_s*1000,
+                               control.feedback_s*1000) if profile is not None else (None, None, None, None))
                     for name, value in (("pair", inputs.pair_age_ms), ("queue", inputs.queue_ms),
                                         ("decision", decision_age)):
                         latency[name].append(value)
@@ -326,7 +385,9 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                            dispatch_count=control.dispatch_count if control else 0,
                            ballistic_search_frames=search.used if search else 0)
         if auto_arm_once:
-            summary.update(held_recoveries=recovered, last_confirmation=last_contact,
+            summary.update(held_recoveries=recovered, initial_recoveries=initial_recoveries,
+                           search_batches=search_batches, same_frame_fk=reused_fk,
+                           last_confirmation=last_contact, last_dispatch=last_dispatch, rgbd_gaps=stream_gaps,
                            overwritten=inputs.overwritten if inputs is not None else 0,
                            overlay_skipped=overlay.skipped if overlay is not None else 0,
                            latency_ms={k: percentiles(v) for k, v in latency.items()})

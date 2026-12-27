@@ -92,8 +92,9 @@ class LiveTCP(unittest.TestCase):
         self.assertEqual(self.flight()["status"], "blocking")
         contact = self.c.contact
         (goal, _), = self.robot.moves
-        duration = BLOCK.move_time(.002)
-        for i in range(8, 16):
+        duration = self.robot.profiles[0].duration_s
+        self.assertGreater(duration, BLOCK.move_time(.002))
+        for i in range(8, 19):
             s = min(1., (i-7)/30/duration)
             self.robot.q = (goal-POS)*.001*(10*s**3-15*s**4+6*s**5)
             if s >= 1:

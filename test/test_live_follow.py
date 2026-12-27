@@ -30,6 +30,7 @@ class Robot:
     def __init__(self):
         self.q = np.zeros(6)
         self.moves = []
+        self.profiles = []
         self.stops = 0
         self.moving = False
 
@@ -42,8 +43,9 @@ class Robot:
     def snapshot(self):
         return self.q.copy(), POS+1000*self.q, 1
 
-    def move(self, pos, *, block):
+    def move(self, pos, *, block, profile=None):
         assert not self.moving
+        self.profiles.append(profile)
         self.moves.append((pos.copy(), block))
         self.moving = True
 

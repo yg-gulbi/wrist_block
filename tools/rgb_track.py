@@ -95,7 +95,7 @@ class AppleTracker:
     """Acquire near a visible wrist. Follow a fixed visual exemplar independently."""
     max_gap = .120
 
-    def __init__(self, models, geometry, *, wrist_camera=None, search=None):
+    def __init__(self, models, geometry, *, wrist_camera=None, search=None, batch_search=False):
         self.models = models
         self.target = getattr(models, "target", None)
         self.base_color = geometry["T_base_color"]
@@ -103,6 +103,7 @@ class AppleTracker:
         # observer has a stationary wrist and never feeds back a virtual pose.
         self.wrist_camera = wrist_camera
         self.search = search
+        self.batch_search = batch_search
         self.radius = geometry["object"]["radius_m"]
         self.origin = geometry["face"].ravel()
         self.normal = geometry["normal"].ravel()
@@ -162,14 +163,17 @@ class AppleTracker:
 
     def detect(self, bgr, roi, near, result):
         """Evaluate one bounded ROI, retrying small red regions at a larger scale."""
-        left, top, right, bottom = roi
-        crop = bgr[top:bottom, left:right]
-        offset = np.array([left, top])
-        matches = []
+        return self._detect_regions(bgr, [(roi, near)], result)[0]
 
-        def check(image, x0, y0, zoom=False):
-            detector = getattr(self.models, "zoom_apples", self.models.apples) if zoom else self.models.apples
-            for x, y, r, b, score in detector(image):
+    def _detect_regions(self, bgr, searches, result, *, batch=None):
+        """Keep wrist gates and duplicate suppression local to each person."""
+        found = [[] for _ in searches]
+        detectors = [None] * len(searches)
+
+        def check(index, image, x0, y0, boxes, zoom):
+            matches = found[index]
+            near = searches[index][1]
+            for x, y, r, b, score in boxes:
                 result["raw_apple_count"] += 1
                 x, y = max(x, 0), max(y, 0)
                 r, b = min(r, image.shape[1]), min(b, image.shape[0])
@@ -184,15 +188,44 @@ class AppleTracker:
                 if self.locked and not .55 <= diameter(box)/diameter(self.box) <= 1.9:
                     continue
                 if not any(overlap(box, prev) > .45 for prev in matches):
-                    result["detector"] = "best.pt" if zoom else "YOLO26s"
+                    detectors[index] = "best.pt" if zoom else "YOLO26s"
                     matches.append(box)
 
-        check(crop, left, top)
-        if not matches:
+        def run(jobs, zoom=False):
+            if not jobs:
+                return
+            if batch is not None and len(jobs) > 1:
+                detections = batch([image for _, image, _, _ in jobs], zoom=zoom)
+                calls = 1
+            else:
+                detector = getattr(self.models, "zoom_apples", self.models.apples) if zoom else self.models.apples
+                detections = (detector(image) for _, image, _, _ in jobs)
+                calls = len(jobs)
+            if not self.locked:
+                result["search_batches"] += calls
+            for job, boxes in zip(jobs, detections, strict=True):
+                check(*job, boxes, zoom)
+
+        wide = [(i, bgr[top:bottom, left:right], left, top)
+                for i, ((left, top, right, bottom), _) in enumerate(searches)]
+        if batch is not None:
+            # A valid 7x7 box needs at least eight red pixels (15%).
+            # A zoom proposal needs forty. Skip only provably empty searches.
+            wide = [job for job in wide if cv2.countNonZero(red_mask(job[1])) >= 8]
+        run(wide)
+        zooms = []
+        for i, crop, left, top in wide:
+            if found[i]:
+                continue
+            near = searches[i][1]
+            offset = np.array([left, top])
             for x, y, r, b in zoom_regions(crop, lambda p: near(p+offset)):
-                result["zoom_count"] += 1
-                check(crop[y:b, x:r], left+x, top+y, zoom=True)
-        return matches
+                zooms.append((i, crop[y:b, x:r], left+x, top+y))
+        result["zoom_count"] += len(zooms)
+        run(zooms, zoom=True)
+        # Preserve the original per-person order even on an ambiguous frame.
+        result["detector"] = next((name for name in reversed(detectors) if name), result["detector"])
+        return found
 
     def select(self, x, y):
         """User identification is local to this run, with no disk image or model updates."""
@@ -246,15 +279,20 @@ class AppleTracker:
         choices = []
         point, self.click = self.click, None
         source = "click" if point is not None else "YOLO"
-        for owner, hands, reach in groups:
+
+        def search(hands, reach):
             roi = region(hands, 1.45*reach, bgr.shape)
-            result["rois"].append(roi)
-            if len(groups) == 1:
-                result["roi"] = roi
+            return roi, lambda p: any(np.linalg.norm(p-w[:2]) <= reach for w in hands)
 
-            def near(p):
-                return any(np.linalg.norm(p-w[:2]) <= reach for w in hands)
-
+        searches = [search(hands, reach) for _, hands, reach in groups]
+        result["rois"] = [roi for roi, _ in searches]
+        if len(groups) == 1:
+            result["roi"] = result["rois"][0]
+        batch = getattr(self.models, "apples_batch", None) if self.batch_search and point is None else None
+        if batch is not None:
+            candidates = self._detect_regions(bgr, searches, result, batch=batch)
+        for i, (owner, hands, reach) in enumerate(groups):
+            roi, near = searches[i]
             if point is not None:
                 if not near(np.asarray(point)):
                     continue
@@ -263,6 +301,8 @@ class AppleTracker:
                     result["selection"] = "no_red"
                     continue
                 boxes = [box]
+            elif batch is not None:
+                boxes = candidates[i]
             else:
                 boxes = self.detect(bgr, roi, near, result)
             for box in boxes:
@@ -341,11 +381,11 @@ class AppleTracker:
         hand, reach = self.same_hand(groups)
         return box, source, hand, reach
 
-    def update(self, stamp, bgr, depth, k):
+    def update(self, stamp, bgr, depth, k, *, pose=None):
         result = dict(state="waiting_person", people=[], wrists=[], roi=None, rois=[], apple=None,
                       source="", detector="", xyz=None, trail=[], predicted=None, track_id=None,
                       at_hand=False, in_view=None, pose_checked=False, zoom_count=0,
-                      raw_apple_count=0, red_apple_count=0)
+                      raw_apple_count=0, red_apple_count=0, search_batches=0)
         if self.stamp is not None and (not 0 < stamp-self.stamp <= self.max_gap or
                                        stamp-self.last_seen > self.max_gap):
             result["state"] = "track_lost" if self.locked else "waiting_ball"
@@ -355,7 +395,7 @@ class AppleTracker:
         # A separation cue used to disable the pose detector until track loss.
         # Look for the original wrist again even if the object stays in view.
         if not self.detached or self.last_pose is None or stamp-self.last_pose >= .20:
-            people, wrists = self.models.pose(bgr)
+            people, wrists = self.models.pose(bgr) if pose is None else pose
             self.last_pose = stamp
             result.update(people=people, wrists=wrists, pose_checked=True)
             groups = list(wrist_groups(people, wrists))

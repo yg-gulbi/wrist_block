@@ -24,6 +24,10 @@ def stamp_ns(message):
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
 
 
+class PairTimeout(RuntimeError):
+    """No synchronized RGB-D despite fresh joint feedback."""
+
+
 class Inputs:
     """Use spin_once and take on one thread. No publishers or robot clients."""
 
@@ -174,8 +178,9 @@ class Inputs:
                      and (self._history is None or self._bracket(t) is not None)), default=None)
         if not fresh or self.k is None or ready is None:
             if monotonic() > self.deadline:
-                raise RuntimeError("stale_joints" if not fresh else
-                                   "No fresh, timestamp-matched color and aligned depth with CameraInfo")
+                if not fresh:
+                    raise RuntimeError("stale_joints")
+                raise PairTimeout("No fresh, timestamp-matched color and aligned depth with CameraInfo")
             return None
         color, depth = self.pending.pop(ready)
         for t in list(self.pending):

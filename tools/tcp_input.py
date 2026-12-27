@@ -3,7 +3,11 @@
 from threading import Event, Lock, Thread
 from time import monotonic_ns
 
-from rgb_input import FUTURE_NS, MAX_IMAGE_NS, MAX_JOINT_NS, Inputs
+from rgb_input import FUTURE_NS, MAX_IMAGE_NS, MAX_JOINT_NS, Inputs, PairTimeout
+
+
+class StreamPause(RuntimeError):
+    """One-shot notification. The consumer must cancel and disarm before continuing."""
 
 
 class LatestInputs:
@@ -17,7 +21,7 @@ class LatestInputs:
         self._stop = Event()
         self._thread = Thread(target=self._run, name="tcp-rgbd", daemon=True)
         self._failure = self._slot = self._exposure = None
-        self._feedback = None
+        self._feedback = self._pause = None
         self._heartbeat = self._sensor_dropped = self._expired = self._overwritten = 0
         self.pair_age_ms = self.queue_ms = None
 
@@ -48,6 +52,8 @@ class LatestInputs:
     def _run(self):
         source = self._inputs
         last_joint = 0
+        received_pair = False
+        resume_by = None
         try:
             while not self._stop.is_set():
                 self._executor.spin_once(timeout_sec=.005)
@@ -58,8 +64,26 @@ class LatestInputs:
                 if joint != last_joint:
                     feedback = (joint, source.at(joint), monotonic_ns())
                     last_joint = joint
-                frame = source.take()
+                if resume_by is not None and monotonic_ns() >= resume_by:
+                    raise RuntimeError("No timestamp-matched RGB-D within the 4 s recovery window")
+                try:
+                    frame = source.take()
+                except PairTimeout:
+                    if not received_pair:
+                        raise
+                    frame = None
+                    if resume_by is None:
+                        resume_by = monotonic_ns() + 4_000_000_000
+                        color, depth = source.latest
+                        now = self._clock.now().nanoseconds
+                        with self._lock:
+                            self._slot = None
+                            self._pause = (f"RGB-D timeout | last color {(now-color)*1e-6:.1f} ms, "
+                                           f"depth {(now-depth)*1e-6:.1f} ms, "
+                                           f"joint {(now-joint)*1e-6:.1f} ms old")
                 if frame is not None:
+                    resume_by = None
+                    received_pair = True
                     q = source.at(frame[0])
                     age = self._clock.now().nanoseconds-frame[0]
                 ready = monotonic_ns()
@@ -103,6 +127,11 @@ class LatestInputs:
         """Take at most one fresh pair without blocking the GUI or motion stops."""
         with self._lock:
             self._check()
+            if self._pause is not None:
+                # Notify even if the stream already resumed while the main
+                # loop was busy. No old authorization crosses an outage.
+                reason, self._pause = self._pause, None
+                raise StreamPause(reason)
             if self._slot is None:
                 return None
             frame, q, age, ready = self._slot

@@ -381,6 +381,8 @@ def draw(bgr, result, age_ms, processing_ms):
             prompt = "AUTO / Hold still"
         else:
             prompt = "R to arm" if tcp_only else "R to restart"
+        if "fresh_points" in live:
+            prompt += f" {live['fresh_points']}/6"
         action = f"{mode}    {prompt}"
         if outside:
             action = "Outside view    " + action

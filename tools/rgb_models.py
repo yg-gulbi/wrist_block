@@ -64,16 +64,23 @@ class Models:
             # Avoid starving the observation loop when the workstation is loaded.
             torch.set_num_threads(1)
 
-    def _predict(self, model, bgr, index, size, confidence):
+    @staticmethod
+    def _image(bgr):
         if (not isinstance(bgr, np.ndarray) or bgr.ndim != 3 or bgr.shape[2] != 3
                 or bgr.dtype != np.uint8 or bgr.size == 0):
             raise ValueError("Expected a non-empty uint8 BGR image")
-        result = model.predict(source=np.ascontiguousarray(bgr), classes=[index],
+        return np.ascontiguousarray(bgr)
+
+    @staticmethod
+    def _boxes(result, index):
+        return [(int(x1), int(y1), int(np.ceil(x2)), int(np.ceil(y2)), score)
+                for x1, y1, x2, y2, score, cls in result.boxes.data.cpu().tolist()
+                if int(cls) == index and x1 < x2 and y1 < y2]
+
+    def _predict(self, model, bgr, index, size, confidence):
+        result = model.predict(source=self._image(bgr), classes=[index],
                                imgsz=size, conf=confidence, **self._options)[0]
-        boxes = [(int(x1), int(y1), int(np.ceil(x2)), int(np.ceil(y2)), score)
-                 for x1, y1, x2, y2, score, cls in result.boxes.data.cpu().tolist()
-                 if int(cls) == index and x1 < x2 and y1 < y2]
-        return boxes, result
+        return self._boxes(result, index), result
 
     def pose(self, bgr):
         """Keep COCO wrist side and the current frame's person index together."""
@@ -97,6 +104,17 @@ class Models:
     def zoom_apples(self, bgr):
         """The local fruit model was trained on close-up fruit."""
         return self._predict(self._fruit, bgr, self._apple_id, 416, .20)[0]
+
+    def apples_batch(self, crops, *, zoom=False):
+        """One result per input crop, in order and in its own pixel coordinates."""
+        images = [self._image(crop) for crop in crops]
+        if not images:
+            return []
+        model, index = (self._fruit, self._apple_id) if zoom else (self._wide, self._wide_id)
+        results = model.predict(source=images, classes=[index], imgsz=416, conf=.20, **self._options)
+        if len(results) != len(images):
+            raise RuntimeError("Expected one detection result per crop")
+        return [self._boxes(result, index) for result in results]
 
 
 def _red_apple(directory, apple_id):

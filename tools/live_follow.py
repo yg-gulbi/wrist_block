@@ -14,6 +14,7 @@ from calibrate import tcp_pose
 from check_workspace import Limits
 from follow_driver import BLOCK_ACCEL_MM_S2, BLOCK_SPEED_MM_S
 from prepare import rotation_error
+from tcp_timing import block_profile
 from rgb_flight import ContactPlane, MAX_AGE_MS, MAX_DEPTH_GAP_S, MAX_FRAME_GAP_S
 
 
@@ -73,14 +74,17 @@ class MotionGuard:
             self.deadline = now + WATCHDOG_S-age_s
             self.lock.notify_all()
 
-    def start(self, posx, block, age_s):
+    def start(self, posx, block, age_s, *, profile=None):
         with self.lock:
             self.check()
             if self.deadline is not None:
                 raise RuntimeError("Overlapping motion")
             # Own even an uncertain acceptance so cleanup attempts a stop.
             self.heartbeat(age_s)
-            self.driver.move(posx, block=block)
+            if profile is None:
+                self.driver.move(posx, block=block)
+            else:
+                self.driver.move(posx, block=block, profile=profile)
 
     def finish(self, *, stop):
         with self.lock:
@@ -116,6 +120,10 @@ class LiveFollow(ContactPlane):
         if throw_transition and not tcp_only:
             raise ValueError("Throw transition requires fixed-Y TCP blocking")
         self.throw_transition = throw_transition
+        self.feedback_s = 1/30 if throw_transition else 0.
+        self.dispatch_profile = None
+        self._exposure_fk = None
+        self.same_frame_fk = False
         self.recheck_point = None
         self.tcp_decision_stage = self.tcp_decision_age_ms = self.tcp_dispatch_age_ms = None
         self.throw_start = None
@@ -174,6 +182,8 @@ class LiveFollow(ContactPlane):
         q = self.inputs.at(stamp_ns)
         pose = self.guard.call(self.driver.fk, q)
         self._check_pose(q, pose)
+        if self.throw_transition:
+            self._exposure_fk = (stamp_ns, q.copy(), pose.copy())
         return pose @ self.mount
 
     def _state(self, status):
@@ -208,7 +218,16 @@ class LiveFollow(ContactPlane):
     def _measured_pose(self):
         self.drain()
         _, q = self.inputs.latest_joints()
-        pose = self.guard.call(self.driver.fk, q)
+        # The same FK query for the same joints on a stationary arm can be
+        # shared within this frame. Never predict or round joint angles.
+        cached, self._exposure_fk = self._exposure_fk, None
+        if (self.throw_transition and self.goal is None and cached is not None
+                and cached[0] == self.last_stamp and np.array_equal(q, cached[1])):
+            self.guard.check()
+            pose = cached[2]
+            self.same_frame_fk = True
+        else:
+            pose = self.guard.call(self.driver.fk, q)
         self._check_pose(q, pose)
         self.feedback_q = q.copy()
         self.current = pose[:3, 3].copy()
@@ -231,7 +250,7 @@ class LiveFollow(ContactPlane):
 
     def _budget(self, goal, contact):
         distance = float(np.linalg.norm(goal-self.current))
-        self.need = 1000*(BLOCK.move_time(distance)+BLOCK.reserve_s)
+        self.need = 1000*(BLOCK.move_time(distance)+BLOCK.reserve_s+self.feedback_s)
         self.left = (contact-self.now_ns()*1e-9)*1000
         return self.need <= self.left
 
@@ -282,21 +301,38 @@ class LiveFollow(ContactPlane):
         age = self._age(stamp)
         if not 0 <= age <= MAX_AGE_MS*.001:
             return self.disarm("stale")
+        if blocking and self.throw_transition:
+            # Recompute after the controller/IK checks, not at first detection.
+            profile = block_profile(float(distance), self.left * .001, BLOCK, feedback_s=self.feedback_s)
+            if profile is None:
+                return self.disarm("too_late")
+            self.need = (profile.duration_s + BLOCK.reserve_s + self.feedback_s) * 1000
+            self.left = (contact - self.now_ns()*1e-9) * 1000
+            if self.left < self.need:
+                return self.disarm("too_late")
+            age = self._age(stamp)
+            if not 0 <= age <= MAX_AGE_MS*.001:
+                return self.disarm("stale")
+            self.dispatch_profile = profile
         self.rest, self.goal, self.contact = self.current.copy(), goal.copy(), contact
         self.started, self.initial_need = monotonic(), self.need
         self.tcp_dispatch_age_ms = age*1000
-        self.guard.start(target, blocking, age)
+        self.guard.start(target, blocking, age, profile=self.dispatch_profile)
         self.dispatch_count += 1
         return self._state("blocking" if blocking else "following")
 
     def _monitor(self, stamp):
         elapsed = monotonic()-self.started
-        if elapsed > 1.25 or (self.contact and self.now_ns()*1e-9 >= self.contact-.05):
+        reserve = BLOCK.reserve_s if self.throw_transition else .05
+        if elapsed > 1.25 or (self.contact and self.now_ns()*1e-9 >= self.contact-reserve):
             return self.disarm("cancelled")
         idle = self.guard.call(self.driver.idle)
         age = self._age(stamp)
         if not 0 <= age <= MAX_AGE_MS*.001:
             return self.disarm("stale")
+        if (self.throw_transition and self.contact is not None and
+                self.contact-self.now_ns()*1e-9 <= reserve):
+            return self.disarm("cancelled")
         if not idle or elapsed < .05:
             self.guard.heartbeat(age)
             return self._state("blocking" if self.contact else "moving")
@@ -314,7 +350,7 @@ class LiveFollow(ContactPlane):
         if np.linalg.norm(actual[:3, 3]-self.goal) > .001 or solution != self.solution:
             raise RuntimeError("Controller stopped outside commanded endpoint")
         if self.tcp_only and (not 0 <= self._age(stamp) <= MAX_AGE_MS*.001 or
-                              self.contact-self.now_ns()*1e-9 < .05):
+                              self.contact-self.now_ns()*1e-9 < reserve):
             return self.disarm("cancelled")
         self.guard.finish(stop=False)
         self.goal = None
@@ -322,25 +358,33 @@ class LiveFollow(ContactPlane):
         self.rest = self.current = actual[:3, 3].copy()
         return self.disarm("aligned") if self.contact else self._state("holding")
 
-    def _delayed_held(self, stamp, result, interval, age):
+    def _delayed_held(self, stamp, result, interval, age, *, first=False):
         """Keep only identity through a short stall, with no motion authority."""
-        valid = (self.tid is not None and self.tid == result["track_id"]
-                 and self.status in ("holding", "rechecking")
+        continuing = (self.armed and self.tid == result.get("track_id")
+                      and self.status in ("acquiring", "holding", "rechecking")
+                      and interval is not None and 0 < interval <= 150_000_000
+                      and 0 < stamp-self.last_hand <= 250_000_000)
+        valid = ((first or continuing)
                  and self.goal is None and self.release is None and self.throw_start is None
-                 and result["state"] == "held" and result.get("at_hand") is True
+                 and result.get("state") == "held" and result.get("at_hand") is True
                  and result.get("pose_checked") is True and result.get("in_view") is True
                  and result.get("source") in ("NanoTrack", "YOLO")
-                 and interval is not None and 0 < interval <= 150_000_000
-                 and 0 <= age <= .150 and stamp-self.last_hand <= 250_000_000)
+                 and 0 <= age <= .150)
         if not valid:
             return self.disarm("stale")
         point = np.asarray(result.get("xyz"), float)
-        reference = self.samples[-1] if self.samples else self.recheck_point
+        reference = point if first else (self.samples[-1] if self.samples else self.recheck_point)
         if (point.shape != (3,) or not np.isfinite(point).all()
                 or np.linalg.norm(point-reference) > .100
                 or (point-self.face) @ self.normal < .50):
             return self.disarm("lost")
-        if self.recheck_point is None:
+        if first:
+            # Fresh on admission, late after feedback. Use this point only
+            # to bound continuity until the first fresh sample arrives.
+            self.tid = result["track_id"]
+            self.last_hand = stamp
+        if first or self.anchor is not None:
+            # A delay during initial acquisition must not renew its deadline.
             self.enabled_at = stamp
         if stamp-self.enabled_at > 2_000_000_000:
             return self.disarm("stale")
@@ -455,11 +499,15 @@ class LiveFollow(ContactPlane):
 
     def update(self, stamp, result, fit, *, enable=False):
         self.guard.check()
+        self.dispatch_profile = None
+        self.same_frame_fk = False
         if self.contact is None:
             self.need = self.left = None
         interval = None if self.last_stamp is None else stamp-self.last_stamp
         gap = interval is not None and not 0 < interval <= 100_000_000
         self.last_stamp = stamp
+        if self.throw_transition and interval is not None and not gap:
+            self.feedback_s = interval / 1_000_000_000
         age = self._age(stamp)
         self.tcp_decision_age_ms, self.tcp_dispatch_age_ms = age*1000, None
         self.tcp_decision_stage = "frame_gap" if gap else "input"
@@ -467,12 +515,12 @@ class LiveFollow(ContactPlane):
             if self.throw_transition:
                 return self._delayed_held(stamp, result, interval, age)
             return self.disarm("stale")
-        tid = result["track_id"]
+        tid = result.get("track_id")
         if not self.armed and not enable:
             self._feedback()
             return self._state("disarmed")
         if (tid is None or (self.armed and self.tid != tid)
-                or result["state"] not in ("held", "separated", "flight")
+                or result.get("state") not in ("held", "separated", "flight")
                 or result.get("source") not in ("YOLO", "NanoTrack")):
             return self.disarm("lost")
         if self.recheck_point is not None and (result["state"] != "held"
@@ -505,7 +553,8 @@ class LiveFollow(ContactPlane):
         self.tcp_decision_stage, self.tcp_decision_age_ms = "feedback", age*1000
         if not 0 <= age <= MAX_AGE_MS*.001:
             if self.throw_transition:
-                return self._delayed_held(stamp, result, interval, age)
+                return self._delayed_held(stamp, result, interval, age,
+                                          first=enable and not self.armed)
             return self.disarm("stale")
         if result["state"] == "held" and result.get("at_hand") is True and result.get("pose_checked"):
             if not self.armed:
