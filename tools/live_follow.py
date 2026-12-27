@@ -107,9 +107,13 @@ class MotionGuard:
 class LiveFollow(ContactPlane):
     """State machine for one operator-selected apple at a time."""
 
-    def __init__(self, geometry, arm, driver, inputs, clock_ns, *, block=False, drain=lambda: None):
+    def __init__(self, geometry, arm, driver, inputs, clock_ns, *, block=False, drain=lambda: None, tcp_only=False):
         super().__init__(geometry)
         self.arm, self.driver, self.inputs, self.now_ns = arm, driver, inputs, clock_ns
+        if tcp_only and not block:
+            raise ValueError("TCP-only control requires blocking")
+        self.tcp_only = tcp_only
+        self.dispatch_count = 0
         self.block = block
         self.drain = drain
         self.base = np.asarray(geometry["T_base_tcp"], float)
@@ -122,6 +126,11 @@ class LiveFollow(ContactPlane):
                 np.linalg.norm(actual[:3, 3]-self.tcp) > .001 or rotation_error(actual, self.base) > .1):
             raise RuntimeError("Expected verified +Y pose and GripperDA_v1 tip at the TCP")
         self._check_pose(q, actual)
+        if tcp_only:
+            # Validate the actual mount above, then use the controller's fixed
+            # Y for both the flight prediction and the command.
+            self.face = actual[:3, 3].copy()
+            self.normal = np.array([0., 1., 0.])
         self.rest_pose = actual
         self.rest = self.current = actual[:3, 3].copy()
         self.goal = self.contact = self.tid = self.anchor = None
@@ -218,6 +227,8 @@ class LiveFollow(ContactPlane):
     def _command(self, stamp, goal, contact=None):
         """One absolute line, verified against controller IK/FK and local model bounds."""
         blocking = contact is not None
+        if self.tcp_only and (not blocking or goal[1] != self.reference[1]*.001):
+            raise RuntimeError("TCP-only control requires a fixed-Y interception")
         max_step = BLOCK.max_travel_m if blocking else STEP
         if not self.table.contains(goal) or np.linalg.norm(goal-self.tcp) > RADIUS:
             return self.disarm("outside_tcp")
@@ -248,8 +259,9 @@ class LiveFollow(ContactPlane):
                     np.linalg.norm(model[:3, 3]-model_start[:3, 3]-fraction*delta) > .001 or
                     rotation_error(model, model_start) > .1):
                 raise RuntimeError("Controller IK branch, FK or relative displacement mismatch")
-        if not self.driver.idle():
-            raise RuntimeError("Controller moved before command")
+        ready = self.driver.ready() if self.tcp_only else self.driver.idle()
+        if not ready:
+            raise RuntimeError("Controller moved before command or no longer ready")
         self.drain()
         _, latest = self.inputs.latest_joints()
         if np.max(np.abs(latest-q)) > np.deg2rad(.1):
@@ -262,16 +274,18 @@ class LiveFollow(ContactPlane):
         self.rest, self.goal, self.contact = self.current.copy(), goal.copy(), contact
         self.started, self.initial_need = monotonic(), self.need
         self.guard.start(target, blocking, age)
+        self.dispatch_count += 1
         return self._state("blocking" if blocking else "following")
 
     def _monitor(self, stamp):
         elapsed = monotonic()-self.started
         if elapsed > 1.25 or (self.contact and self.now_ns()*1e-9 >= self.contact-.05):
             return self.disarm("cancelled")
-        if not self.guard.call(self.driver.idle) or elapsed < .05:
-            age = self._age(stamp)
-            if not 0 <= age <= MAX_AGE_MS*.001:
-                return self.disarm("stale")
+        idle = self.guard.call(self.driver.idle)
+        age = self._age(stamp)
+        if not 0 <= age <= MAX_AGE_MS*.001:
+            return self.disarm("stale")
+        if not idle or elapsed < .05:
             self.guard.heartbeat(age)
             return self._state("blocking" if self.contact else "moving")
         # A transient idle reading at start is not proof of arrival. Wait for
@@ -281,12 +295,16 @@ class LiveFollow(ContactPlane):
                 return self.disarm("cancelled")
             self.guard.heartbeat(self._age(stamp))
             return self._state("blocking" if self.contact else "moving")
-        self.guard.finish(stop=False)
-        q, pos, solution = self.driver.snapshot()
+        # Keep the stop armed through the final measured endpoint check.
+        q, pos, solution = self.guard.call(self.driver.snapshot)
         actual = tcp_pose(pos)
         self._check_pose(q, actual)
         if np.linalg.norm(actual[:3, 3]-self.goal) > .001 or solution != self.solution:
             raise RuntimeError("Controller stopped outside commanded endpoint")
+        if self.tcp_only and (not 0 <= self._age(stamp) <= MAX_AGE_MS*.001 or
+                              self.contact-self.now_ns()*1e-9 < .05):
+            return self.disarm("cancelled")
+        self.guard.finish(stop=False)
         self.goal = None
         self.rest_pose = actual
         self.rest = self.current = actual[:3, 3].copy()
@@ -310,6 +328,8 @@ class LiveFollow(ContactPlane):
             if len(self.samples) < 6 or np.linalg.norm(np.ptp(self.samples, axis=0)) > .030:
                 return self._state("acquiring")
             self.anchor = np.median(self.samples, axis=0), self.current.copy()
+        if self.tcp_only:
+            return self._state("holding")
         return self._follow_held(stamp, point, acquiring)
 
     def _follow_held(self, stamp, point, acquiring):
@@ -349,7 +369,7 @@ class LiveFollow(ContactPlane):
                 or not 0. < contact-self.now_ns()*1e-9 <= 1.
                 or abs((target-self.face) @ self.normal) > 1e-6):
             return self.disarm("cancelled")
-        goal = self.tcp + target-self.face
+        goal = target.copy() if self.tcp_only else self.tcp + target-self.face
         goal[1] = self.reference[1]*.001
         if self.goal is not None:
             if np.linalg.norm(goal-self.goal) > .005 or abs(contact-self.contact) >= .005:

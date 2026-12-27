@@ -18,6 +18,7 @@ from rgb_input import Inputs
 from rgb_observe import MEASUREMENT_FIELDS, measurement_row, percentiles
 from rgb_track import AppleTracker
 from rgb_view import draw
+from tcp_search import BallSearch
 
 
 WINDOW = "Wrist RGB | LIVE ARM | SPACE stop | Q exit"
@@ -44,7 +45,9 @@ def interruptible():
             signal.signal(sig, handler)
 
 
-def observe_live(models, measured, out, arm, *, block, center_mode=False):
+def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_only=False):
+    if tcp_only and (not block or center_mode):
+        raise ValueError("TCP-only mode requires blocking without centering")
     if center_mode and block:
         raise ValueError("Held centering cannot be combined with blocking")
     import rclpy
@@ -54,7 +57,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
     statuses, states = Counter(), Counter()
     dispatch_count, stale_by_stage = 0, Counter()
     ages = []
-    inputs = None
+    inputs = control = search = None
+    outcome = "closed"
     try:
         with interruptible(), ExitStack() as stack:
             service = rclpy.create_node("wrist_follow_service", enable_rosout=False,
@@ -67,8 +71,9 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
             if node.get_clock().ros_time_is_active:
                 raise RuntimeError("Physical follow requires a system clock")
             inputs = Inputs(node, measured["joint_reference"], moving=True)
-            tracker = AppleTracker(models, measured)
-            predictor = None if center_mode else FlightPredictor(measured)
+            search = BallSearch() if tcp_only else None
+            tracker = AppleTracker(models, measured, search=search) if tcp_only else AppleTracker(models, measured)
+            predictor = None if center_mode or tcp_only else FlightPredictor(measured)
 
             def now():
                 return node.get_clock().now().nanoseconds
@@ -95,7 +100,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
             cv2.setMouseCallback(WINDOW, mouse)
             stream = stack.enter_context((data / "decisions.csv").open("x", newline="", buffering=1))
             log = csv.writer(stream)
-            log.writerow(FIELDS)
+            log.writerow(FIELDS + (["live_tcp_only", "search_model", "dispatch_count"] if tcp_only else []))
             if center_mode:
                 checker_node = rclpy.create_node("wrist_center_checker", enable_rosout=False,
                                                 start_parameter_services=False)
@@ -105,17 +110,25 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
                 control = CenterFollow(measured, arm, driver, inputs, now, checker=checker, drain=drain)
                 instructions = ("CENTER HELD | wrist steps <=1.25 deg at 5 deg/s, "
                                 "15 deg maximum from +Y. No flight move.")
+            elif tcp_only:
+                control = LiveFollow(measured, arm, driver, inputs, now, block=True, tcp_only=True, drain=drain)
+                instructions = ("TCP ONLY | Fixed Y and wrist. No held move. "
+                                "One block <=10 mm at 50 mm/s, 250 mm/s^2, 100 ms reserve.")
             else:
                 control = LiveFollow(measured, arm, driver, inputs, now, block=block, drain=drain)
                 instructions = ("Held steps <=4 mm at 20 mm/s. "
                                 + ("One TCP block <=10 mm at 50 mm/s enabled." if block else "No flight move."))
             # Registered last: stop before closing file, window, clients or ROS.
             stack.callback(control.close)
-            print("LIVE ARM | +Y rechecked. Automatic follow after six stable HELD frames. "
+            if tcp_only:
+                predictor = FlightPredictor(dict(measured, face=control.face, normal=control.normal))
+            activation = ("DISARMED. R prepares one throw after six stable HELD frames. " if tcp_only
+                          else "Automatic follow after six stable HELD frames. ")
+            print("LIVE ARM | +Y rechecked. " + activation +
                   "SPACE stops, R restarts after stop, Q exits. " + instructions, flush=True)
             first = last = previous = None
             displayed, last_reset = 0., float("-inf")
-            auto_wait = True
+            auto_wait = not tcp_only
             while rclpy.ok():
                 control.guard.check()
                 rclpy.spin_once(node, timeout_sec=.005)
@@ -145,6 +158,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
                     if last is not None and monotonic()-displayed >= .100:
                         live = control.disarm("stale")
                         live["auto_wait"] = auto_wait
+                        if tcp_only:
+                            live["tcp_only"] = True
                         last = None
                         expired = dict(result, state="track_lost", live=live, apple=None,
                                        prediction=dict(status="stale"), xyz=None, in_view=None)
@@ -165,6 +180,8 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
                     fit = predictor.update(stamp_s, result, (now()-stamp)*1e-6)
                     age = (now()-stamp)*1e-6
                     fit = predictor.finish(fit, stamp_s, age)
+                    if search is not None:
+                        search.update(predictor, fit, (stamp-first)*1e-9)
                 enable = (auto_wait and not control.armed and result["state"] == "held"
                           and result.get("at_hand") is True and result.get("pose_checked") is True
                           and result["track_id"] is not None and result["source"] in ("NanoTrack", "YOLO")
@@ -174,6 +191,12 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
                 # Once tracking begins, a stop or loss must stay latched.
                 if live["armed"] and live["status"] != "acquiring":
                     auto_wait = False
+                if tcp_only:
+                    # Consume the local operator's request once, even if the
+                    # new track is lost during the six-frame acquisition.
+                    if enable:
+                        auto_wait = False
+                    live["tcp_only"] = True
                 live["auto_wait"] = auto_wait
                 ms = (perf_counter()-start)*1000
                 result.update(live=live, prediction=fit)
@@ -184,12 +207,13 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
                 dispatch_age = live.get("dispatch_age_ms")
                 decision_age = live.get("decision_age_ms")
                 stage = live.get("decision_stage")
+                extra = (1, result.get("search_model"), control.dispatch_count) if tcp_only else ()
                 log.writerow((*measurement_row(stamp, result, ms, age, inputs.dropped),
                               live["status"], int(live["armed"]), int(auto_wait), int(block), *live["tcp"],
                               *(live.get("goal") or [None]*3), live.get("need_ms"), live.get("left_ms"),
                               int(center_mode), *(error if error is not None else [None]*2),
                               live.get("band_px"), *(zyz if zyz is not None else [None]*3),
-                              live.get("angle_deg"), dispatch_age, decision_age, stage))
+                              live.get("angle_deg"), dispatch_age, decision_age, stage, *extra))
                 if center_mode:
                     if dispatch_age is not None:
                         dispatch_count += 1
@@ -213,11 +237,19 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False):
                 cv2.imshow(WINDOW, draw(bgr, result, age, ms))
                 last, displayed = stamp, monotonic()
     except KeyboardInterrupt:
+        outcome = "interrupted"
         print("Live session interrupted.", flush=True)
+    except Exception as exc:
+        outcome = repr(exc)
+        raise
     finally:
         summary = dict(frames=len(ages), states=states, live_statuses=statuses, block_enabled=block,
                        center_mode=center_mode,
                        dropped=inputs.dropped if inputs else 0, age_ms=percentiles(ages))
+        if tcp_only:
+            summary.update(live_tcp_only=True, outcome=outcome,
+                           dispatch_count=control.dispatch_count if control else 0,
+                           ballistic_search_frames=search.used if search else 0)
         if center_mode:
             summary.update(dispatch_count=dispatch_count, stale_by_stage=stale_by_stage)
         (data / "summary.json").write_text(json.dumps(summary, indent=2)+"\n", encoding="utf-8")

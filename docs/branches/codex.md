@@ -53,3 +53,16 @@
 | `docs/parts/camera_guard/` | 장착 도면 없음 | 설계 기록, 가조립용 제작 묶음과 1:1 대조 도면 추가 |
 
 [CG-01~04](../parts/camera_guard/camera_guard.md) 공칭 설계 시험 통과. 세로 광로 여유는 1.324 mm, 지름 80 mm 강체 구의 정면 여유는 5.088 mm다. CG-05는 실제 브래킷과 출력 치수, 장착 전후 영상 및 더미 충격 시험 전까지 보류한다. ROS와 실기 코드는 그대로다.
+
+## 2026-12-27 실기용 TCP 차단
+
+기준은 `7eac2b0`이다. 포물선 추적을 유지하면서 사용자가 허용한 투구에 한해 고정된 Y와 손목 방향으로 TCP의 X·Z 이동을 요청한다. 기존의 별도 홈 복귀와 연속 손목 추종 작업은 포함하지 않는다.
+
+| 함께 옮길 경로 | 변경 전 | 변경 후와 이유 |
+|---|---|---|
+| `tools/start_y.py`, `tools/live_observe.py` | 실기 차단은 손 추종과 함께 사용 | `--move-from-home --block-tcp`에서 +Y 도착 후 해제로 시작한다. R로 한 투구만 준비하고 창·로그에서 준비와 차단을 구분한다. |
+| `tools/live_follow.py` | 실제 장착 법선에서 계산, 손에 들었을 때 추종 | 장착 검증 후 TCP의 Y와 +Y 법선으로 계산하고 손에 든 동안 이동 0회다. 10 mm, 50 mm/s, 250 mm/s², 100 ms 여유를 유지한다. 공통 종료 경로에서 피드백 나이와 끝점을 확인할 때까지 정지 감시를 유지한다. |
+| `tools/rgb_view.py`, `tools/tcp_search.py` | 정지 모의만 포물선 검색과 TCP 표시 | 움직이는 카메라의 노출 시점 FK로 검색하고 실기에서 `TCP BLOCK`과 `3D search`를 표시한다. |
+| `tools/tcp_telemetry.py` | 실기 차단 전용 토크 기록 없음 | `joint_states`와 두 읽기 전용 서비스로 6축 위치·속도, effort, 관절 및 외력 토크와 누락을 분리한다. |
+
+`test/test_live_tcp.py`, `test/test_live_tcp_flow.py`, `test/test_live_tcp_start.py`, `test/test_tcp_telemetry.py`를 함께 옮긴다. 기존 ROS 인터페이스와 다른 실행 모드의 CSV 열은 유지했다. [L0~L4 근거와 현장 절차](../parts/flight/flight.md#2026-12-27-실기용-tcp-차단)에 따라 오프라인 검증을 마쳤다. 합성 2 mm 차단 요청 1회, 보관 투구 0회다. 실제 동작과 접촉, 토크 기록, 시작 경로의 물리적 간섭과 정지 시간 확인은 현장 인수에 남겼다.

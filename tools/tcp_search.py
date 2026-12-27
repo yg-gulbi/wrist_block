@@ -1,4 +1,4 @@
-"""Short-horizon image search for the stationary TCP preview, never a detection."""
+"""Short-horizon search using the camera at the next exposure, never a detection."""
 
 import numpy as np
 

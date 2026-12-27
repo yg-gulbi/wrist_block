@@ -274,7 +274,7 @@ def draw(bgr, result, age_ms, processing_ms):
     show_reach = state == "flight" and live is None
     motion = live if live is not None else result.get("motion")
     prediction = result.get("prediction") or {}
-    tcp_only = live is None and motion is not None and "tcp_preview" in motion
+    tcp_only = motion is not None and ("tcp_preview" in motion or motion.get("tcp_only", False))
     if tcp_only and (not -2 <= age_ms <= MAX_AGE_MS or motion.get("status") == "stale"):
         prediction = dict(status="stale")
     elif tcp_only and (motion.get("status") == "expired" or prediction.get("reach_status") == "expired"):
@@ -365,12 +365,14 @@ def draw(bgr, result, age_ms, processing_ms):
         action += "    R / right-click to reset"
     else:
         mode = "CENTER HELD" if center_mode else ("FOLLOW + BLOCK" if live.get("block") else "FOLLOW ONLY")
+        if tcp_only:
+            mode = "TCP BLOCK"
         if armed:
             prompt = "ARMED"
         elif live.get("auto_wait"):
             prompt = "AUTO / Hold still"
         else:
-            prompt = "R to restart"
+            prompt = "R to arm" if tcp_only else "R to restart"
         action = f"{mode}    {prompt}"
         if outside:
             action = "Outside view    " + action

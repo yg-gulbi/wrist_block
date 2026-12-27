@@ -359,6 +359,12 @@ def validate_follow(args):
     block = getattr(args, "block", False) is True
     center = getattr(args, "center_held", False) is True
     pad = getattr(args, "preview_pad_mm", None)
+    if getattr(args, "block_tcp", False) and (
+            not args.move_from_home or args.observe or args.headless or args.depth_only
+            or center or follow or block or getattr(args, "smooth", None) is not None
+            or pad is not None or getattr(args, "preview_tcp", False)
+            or getattr(args, "standby_xz_mm", None) is not None):
+        raise ValueError("--block-tcp requires --move-from-home with RGB window and no other tracking options")
     if getattr(args, "preview_tcp", False) and (
             not args.observe or args.depth_only or args.move_from_home or follow or block or center
             or pad is not None or getattr(args, "standby_xz_mm", None) is not None):
@@ -387,7 +393,8 @@ def validate_follow(args):
 
 def run(args):
     follow, block, center = validate_follow(args)
-    live = follow or center
+    tcp_only = getattr(args, "block_tcp", False)
+    live = follow or center or tcp_only
     table, target = load_setup(ROOT / "config/start_y.yml")
     preview = {}
     if getattr(args, "preview_tcp", False):
@@ -421,7 +428,12 @@ def run(args):
         rclpy.init(args=[], signal_handler_options=SignalHandlerOptions.NO)
     else:
         rclpy.init(args=[])
+    telemetry = None
     try:
+        if tcp_only:
+            from tcp_telemetry import Telemetry
+            telemetry = Telemetry(out)
+            telemetry.start()
         node = rclpy.create_node("wrist_start_y")
         try:
             robot = Controller(node, allow_move=args.return_home is not None)
@@ -446,7 +458,10 @@ def run(args):
                         handeye = RGB_HANDEYE
                     action = "HOME -> +Y (physical turn)" if at_home else "Already at +Y (no turn)"
                     print(f"STEP 0 | {action} | handeye {handeye}", flush=True)
-                    if center:
+                    if tcp_only:
+                        print("PHYSICAL startup motion may begin before R. After +Y, press R to enable "
+                              "one fixed-Y TCP block. No held movement.", flush=True)
+                    elif center:
                         print("STEP 7 | PHYSICAL centering by rotating about a fixed TCP. "
                               "Automatic after six valid HELD frames. No blocking.", flush=True)
                     elif follow:
@@ -459,7 +474,7 @@ def run(args):
                     raise ValueError("Specify the installed wrist calibration with --handeye or HAND_EYE")
                 if not args.headless and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
                     if live:
-                        flag = "--center-held" if center else "--follow-held"
+                        flag = "--block-tcp" if tcp_only else "--center-held" if center else "--follow-held"
                         raise RuntimeError(f"{flag} requires a display for the live controls")
                     raise RuntimeError("Display not available. Use --headless for console output")
                 if rgb:
@@ -504,12 +519,18 @@ def run(args):
             node.destroy_node()
         if center:
             return observe_live(models, measured, out, arm, block=False, center_mode=True)
+        if tcp_only:
+            return observe_live(models, measured, out, arm, block=True, tcp_only=True)
         if follow:
             return observe_live(models, measured, out, arm, block=block)
         if rgb:
             return observe(models, measured, out, args.headless, args.seconds, **preview)
     finally:
-        rclpy.try_shutdown()
+        try:
+            if telemetry is not None:
+                telemetry.close()
+        finally:
+            rclpy.try_shutdown()
     print("STEP 1–3 | Keep the scene empty until 'Background captured'.", flush=True)
     command = [str(observer), "--ros-args", "-p", f"geometry:={out}/pose.yml",
                "-p", f"out:={out}/data", "-p", f"show_steps:={str(not args.headless).lower()}"]
@@ -536,6 +557,9 @@ def main():
                         help="With --move-from-home, PHYSICALLY rotate about a fixed TCP to center "
                              "the apple automatically after six valid HELD frames. "
                              "Incompatible with --follow-held and --block")
+    parser.add_argument("--block-tcp", action="store_true",
+                        help="PHYSICAL --move-from-home startup, then R enables one fixed-Y TCP block "
+                             "after release. No held movement or swing")
     parser.add_argument("--block", action="store_true",
                         help="Also enable PHYSICAL blocking after release. Requires --follow-held")
     parser.add_argument("--headless", action="store_true", help="no observation window")

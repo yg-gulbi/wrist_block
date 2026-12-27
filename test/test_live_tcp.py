@@ -1,0 +1,142 @@
+"""L1. Hardware state machine with an in-memory driver, no ROS or robot."""
+
+import unittest
+from unittest.mock import Mock
+
+import numpy as np
+
+from test_live_follow import Robot, HELD, RELEASED, POS
+from follow_demo import geometry
+from live_follow import LiveFollow, BLOCK
+from rgb_flight import FlightPredictor
+
+
+class LiveTCP(unittest.TestCase):
+    def setUp(self):
+        self.now = 1_798_354_919_000_000_000
+        self.robot = Robot()
+        self.robot.ready = Mock(return_value=True)
+        # The measured camera pose and contact convention are separate.
+        self.g = dict(geometry(), joint_reference=np.zeros((6, 1)),
+                      normal=np.array([.01, np.sqrt(.9999), 0.]))
+        self.c = self.create(self.g)
+        self.addCleanup(self.c.close)
+        self.predictor = FlightPredictor(dict(self.g, face=self.c.face, normal=self.c.normal))
+
+    def create(self, g):
+        return LiveFollow(g, self.robot, self.robot, self.robot, lambda: self.now,
+                          block=True, tcp_only=True)
+
+    def frame(self, sample=HELD, *, enable=False, fit=None):
+        self.now += 33_333_333
+        stamp = self.now-30_000_000
+        if fit is None:
+            fit = self.predictor.update(stamp/1e9, sample, 30.)
+        return self.c.update(stamp, sample, fit, enable=enable)
+
+    def arm(self):
+        for i in range(6):
+            state = self.frame(enable=i == 0)
+        self.assertEqual(state["status"], "holding")
+        self.assertTrue(state["armed"])
+
+    def flight(self, *, dx=.002, duration=.68, frames=8):
+        for i in range(frames):
+            t = i/30-duration
+            point = [.38+dx, .27-1.13/duration*t, .55-4.905*t*(t+duration)]
+            state = self.frame(dict(RELEASED, xyz=point))
+        return state
+
+    def test_check_mount_before_switching_to_fixed_y(self):
+        for change in (dict(face=[.38, .24, .55]), dict(normal=[1., 0., 0.])):
+            with self.assertRaisesRegex(RuntimeError, "verified"):
+                self.create(dict(self.g, **change))
+        np.testing.assert_array_equal(self.c.normal, [0., 1., 0.])
+        self.assertEqual(self.g["normal"][0], .01)
+        self.assertEqual(self.c.face[1], POS[1]*.001)
+        with self.assertRaisesRegex(RuntimeError, "fixed-Y"):
+            self.c._command(self.now, self.c.tcp.copy())
+
+    def test_hold_and_early_are_stationary_then_one_line_and_verified_stop(self):
+        self.arm()
+        for i in range(12):
+            state = self.frame(dict(HELD, xyz=[.32+.012*i, 1.4, .55+.01*i]))
+            self.assertEqual(state["status"], "holding")
+        self.assertEqual(self.flight(frames=7)["status"], "released")
+        self.assertEqual(self.robot.moves, [])
+        target = np.array([.382, .23, .553])
+        fit = dict(status="confirmed", target=target, contact_s=self.now*1e-9+.55,
+                   inside_tcp=True, ballistic=True)
+        state = self.frame(RELEASED, fit=fit)
+        self.assertEqual(state["status"], "blocking")
+        self.assertLessEqual(state["need_ms"], state["left_ms"])
+        self.robot.ready.assert_called_once()
+        (cmd, block), = self.robot.moves
+        self.assertTrue(block)
+        np.testing.assert_allclose(cmd, POS+[2, 0, 3, 0, 0, 0])
+        self.robot.finish()
+        self.c.started -= .22
+        state = self.frame(RELEASED, fit=fit)
+        self.assertEqual(state["status"], "aligned")
+        self.assertFalse(state["armed"])
+        self.assertEqual(self.robot.stops, 0)
+        for _ in range(8):
+            self.frame()
+        self.flight()
+        self.assertEqual(self.c.dispatch_count, 1)
+        self.assertEqual(len(self.robot.moves), 1)
+
+    def test_lost_or_deviating_ball_stops_command_and_never_chases(self):
+        for change in ("lost", "drift", "time"):
+            self.arm()
+            self.assertEqual(self.flight()["status"], "blocking")
+            n = self.c.dispatch_count
+            if change == "lost":
+                state = self.frame(dict(RELEASED, xyz=None))
+            else:
+                fit = dict(status="confirmed", target=[.389 if change == "drift" else .382, .23, .55],
+                           contact_s=self.c.contact+(.006 if change == "time" else 0.),
+                           inside_tcp=True, ballistic=True)
+                state = self.frame(RELEASED, fit=fit)
+            self.assertFalse(state["armed"])
+            self.assertEqual(self.robot.stops, n)
+            self.assertEqual(len(self.robot.moves), n)
+
+    def test_time_distance_and_actuator_limits(self):
+        self.assertEqual((BLOCK.max_travel_m, BLOCK.max_speed_mps, BLOCK.max_accel_mps2,
+                          BLOCK.reserve_s), (.01, .05, .25, .1))
+        self.arm()
+        self.assertEqual(self.flight(duration=.30)["status"], "too_late")
+        self.arm()
+        fit = dict(status="confirmed", target=[.391, .23, .55], contact_s=self.now*1e-9+.90,
+                   inside_tcp=True, ballistic=True)
+        self.assertEqual(self.frame(RELEASED, fit=fit)["status"], "outside_tcp")
+        self.assertFalse(self.robot.moves)
+
+    def test_last_ready_and_age_checks(self):
+        self.arm()
+        self.robot.ready.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "no longer ready"):
+            self.flight()
+        self.assertFalse(self.robot.moves)
+        self.c.disarm()
+        self.arm()
+        def slow():
+            self.now += 71_000_000
+            return True
+        self.robot.ready.side_effect = slow
+        self.assertEqual(self.flight()["status"], "stale")
+        self.assertFalse(self.robot.moves)
+
+    def test_endpoint_error_keeps_stop_guard_until_cleanup(self):
+        self.arm()
+        self.flight()
+        self.robot.finish()
+        self.c.started -= .2
+        self.robot.snapshot = Mock(side_effect=RuntimeError("unknown endpoint"))
+        fit = dict(status="confirmed", target=[.382, .23, .55], contact_s=self.c.contact,
+                   inside_tcp=True, ballistic=True)
+        with self.assertRaisesRegex(RuntimeError, "unknown endpoint"):
+            self.frame(RELEASED, fit=fit)
+        self.doCleanups()
+        self.assertEqual(self.robot.stops, 1)
