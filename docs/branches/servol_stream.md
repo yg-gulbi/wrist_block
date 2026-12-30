@@ -82,3 +82,13 @@
 - 모의 296회에서 지연 80 ms일 때 빗나간 거리 중앙값은 정지 82 mm, 50 mm/s 76 mm, 450 mm/s 12 mm다.
 - 실제 로봇과 카메라로는 실행하지 않았다. 토픽 이름, 명령 지연, 실제 가속도를 현장에서 먼저 확인해야 한다.
 - 로봇 한도는 사용자 결정이 필요해 기본값을 기존 막기 한도로 두었다.
+
+## 2026-12-30 SciPy 1.17 이상 호환
+
+| 함께 옮길 경로 | 변경 전 | 변경 후와 이유 |
+|---|---|---|
+| `tools/kinematics.py`의 `Arm.frames()` | `Rotation.from_euler("z", q)` | `Rotation.from_euler("z", np.reshape(q, (-1, 1)))`. SciPy 1.17.1과 1.18.1은 축 하나에 관절 6개를 1차원으로 넣으면 `Expected last dimension of angles`로 거부한다. 계산 결과는 같다. |
+
+- 같은 가상환경(SciPy 1.17.1, NumPy 2.5.3)에서 가짜 로봇으로 `servol_test.sh` 점검과 1단계를 확인했다.
+- 실제 로봇에서는 Wi-Fi를 거쳐 `--go-start`로 +Y 자세까지 이동했다. 반응 시험은 이동 전에 두 번 중단됐다. 관절 값이 보통 27 ms, 최대 184 ms 늦었고 `CheckMotion`, `Ikin` 응답이 60 ms를 넘었다. 드라이버가 켜진 PC나 유선 연결에서 실행해야 한다.
+- OpenCV 5.0.0과 NumPy 2.5.3에서는 `tools/rgb_replay.py`의 `geometry()`가 `pose.yml`을 읽지 못해 관련 시험 6건이 실패한다. 실기 제어와 반응 시험은 이 함수를 쓰지 않는다. 아직 고치지 않았다.
