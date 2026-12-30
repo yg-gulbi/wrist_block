@@ -8,6 +8,9 @@ from test_live_follow import HELD, RELEASED, Robot, geometry
 from live_follow import LiveFollow
 
 
+PENDING = dict(HELD, at_hand=False, pose_checked=False, hand_pending=True)
+
+
 class TCPAcquire(unittest.TestCase):
     def setUp(self):
         self.robot = Robot()
@@ -121,3 +124,69 @@ class TCPAcquire(unittest.TestCase):
         self.assertEqual(self.frame(enable=True), "acquiring")
         self.assertEqual(self.frame(age=103), "stale")
         self.assertFalse(self.c.armed)
+
+    # AS-05. The wrist of a recent exposure is still being computed.
+
+    def ready(self):
+        for i in range(6):
+            state = self.frame(enable=i == 0, age=30)
+        self.assertEqual(state, "holding")
+
+    def test_pending_hand_restarts_the_six_samples_before_ready(self):
+        self.frame(enable=True, age=30)
+        for _ in range(3):
+            self.assertEqual(self.frame(age=30), "acquiring")
+        self.assertEqual(self.frame(PENDING, age=30), "acquiring")
+        self.assertFalse(self.c.samples)
+        self.assertEqual([self.frame(age=30) for _ in range(6)], ["acquiring"]*5+["holding"])
+
+    def test_pending_hand_during_recheck_needs_six_new_samples(self):
+        self.ready()
+        self.assertEqual(self.frame(age=110), "rechecking")
+        self.assertEqual(self.frame(PENDING, age=30), "acquiring")
+        self.assertIsNone(self.c.anchor)
+        self.assertEqual([self.frame(age=30) for _ in range(6)], ["acquiring"]*5+["holding"])
+
+    def test_pending_after_ready_keeps_identity_for_350ms_without_a_move(self):
+        self.ready()
+        for i in range(1, 11):
+            self.assertEqual(self.frame(dict(PENDING, xyz=[.32, 1.4-.06*i, .55]), age=30), "throwing")
+            self.assertTrue(self.c.armed)
+        self.assertEqual(self.frame(dict(PENDING, xyz=[.32, .74, .55]), age=30), "throwing")
+        self.assertEqual(self.frame(dict(PENDING, xyz=[.32, .68, .55]), age=30), "lost")
+        self.assertFalse(self.c.armed)
+        self.assertEqual(self.frame(), "disarmed")
+
+    def test_returning_evidence_renews_and_separation_releases(self):
+        self.ready()
+        for _ in range(3):
+            for _ in range(8):
+                self.assertEqual(self.frame(PENDING, age=30), "throwing")
+            self.assertEqual(self.frame(age=30), "holding")
+        self.assertEqual(self.frame(PENDING, age=30), "throwing")
+        self.assertEqual(self.frame(dict(RELEASED, xyz=[.32, 1.35, .55]), age=30), "released")
+        self.assertTrue(self.c.armed)
+        # A pending hand cannot reopen a released throw.
+        self.assertEqual(self.frame(PENDING, age=30), "lost")
+
+    def test_pending_rejects_jumps_identity_view_and_long_depth_gaps(self):
+        far = dict(PENDING, xyz=[.32, .9, .55])
+        for sample, state in ((far, "lost"), (dict(PENDING, track_id=3), "lost"),
+                              (dict(PENDING, in_view=False), "outside_view"),
+                              (dict(PENDING, source="template"), "lost")):
+            with self.subTest(sample=sample):
+                self.ready()
+                self.assertEqual(self.frame(sample, age=30), state)
+                self.assertFalse(self.c.armed)
+        missing = dict(PENDING, xyz=None, in_view=None)
+        self.ready()
+        self.assertEqual([self.frame(missing, age=30) for _ in range(3)], ["depth_gap"]*2+["lost"])
+        self.ready()
+        self.assertEqual([self.frame(s, age=30) for s in (missing, PENDING, missing, HELD)],
+                         ["depth_gap", "throwing", "depth_gap", "holding"])
+
+    def test_pending_never_arms_and_is_lost_in_manual_mode(self):
+        self.assertEqual(self.frame(PENDING, age=30), "disarmed")
+        self.ready()
+        self.c.throw_transition = False
+        self.assertEqual(self.frame(PENDING, age=30), "lost")

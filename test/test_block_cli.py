@@ -26,7 +26,7 @@ class TestBlockCLI(unittest.TestCase):
         self.start.robot.move.assert_called_once()
         self.start.observe.assert_called_once()
         self.assertEqual(self.start.observe.call_args.kwargs,
-                         dict(preview_pad_mm=60., standby_xz_mm=[270., 360.]))
+                         dict(preview_pad_mm=60., standby_xz_mm=[270., 360.], async_pose=True))
         self.assertIn("+Y RECHECKED", str(self.start.output.call_args_list))
 
     def test_observe_defaults_pad_only_and_inclusive_standby_bounds(self):
@@ -37,7 +37,7 @@ class TestBlockCLI(unittest.TestCase):
             with self.subTest(flags=flags):
                 self.assertEqual(self.invoke("--observe", "--headless", "--seconds", "3", *flags), 0)
                 self.assertEqual(self.start.observe.call_args.args[-2:], (True, 3.))
-                self.assertEqual(self.start.observe.call_args.kwargs, expected)
+                self.assertEqual(self.start.observe.call_args.kwargs, dict(expected, async_pose=True))
         self.start.robot.move.assert_not_called()
 
     def reject(self, *options):

@@ -24,6 +24,10 @@ HELD = dict(state="held", people=[(4, 6, 15, 30, .8)], wrists=[(7, 15, .9)],
             predicted=None, raw_apple_count=3, red_apple_count=1)
 
 
+def scene_camera():
+    return np.asarray(geometry()["T_base_color"], float)
+
+
 class TestRGBObserve(unittest.TestCase):
     def setUp(self):
         tmp = TemporaryDirectory()
@@ -47,7 +51,7 @@ class TestRGBObserve(unittest.TestCase):
         tcp = np.eye(4)
         tcp[:3, 3] = [.3, .23, .55]
         geometry = dict(joint_reference=[0.] * 6, face=tcp[:3, 3], normal=[0., 1., 0.],
-                        T_base_tcp=tcp, object=dict(radius_m=.04),
+                        T_base_tcp=tcp, T_base_color=scene_camera(), object=dict(radius_m=.04),
                         tcp_workspace=dict(x_min_m=0., x_max_m=.58, y_min_m=-.3,
                                            y_max_m=.3, z_min_m=.02))
         result = observer.observe(None, geometry, self.out, **kwargs)
@@ -361,6 +365,99 @@ class TestRGBObserve(unittest.TestCase):
         self.assertEqual([r["status"] for r in actual].index("confirmed"), 8)
         self.assertEqual([r["status"] for r in previous].index("confirmed"), 9)
         self.assertEqual(log.read_bytes(), original)
+
+    def test_late_separation_and_its_replay_agree_on_every_frame(self):
+        """AS-06. The recorded columns are enough to reproduce the predictions offline."""
+        scene = geometry()
+        scene["T_base_tcp"][0, 3] = .30
+        scene["object"]["drag_per_s"] = 0.
+        write_yaml(self.out / "pose.yml", scene)
+        ticks = iter(range(14))
+
+        def frame():
+            stamp = START + next(ticks)*33_333_333
+            self.node.get_clock.return_value.now.return_value.nanoseconds = stamp + 30_000_000
+            return stamp, None, None, None
+
+        rows = []
+        for i in range(14):
+            dt = i/30-.60
+            rows.append(dict(HELD, state="held" if i < 9 else "separated", at_hand=i < 3, source="NanoTrack",
+                             xyz=[.302, .27 - 3*dt, .55 - 2.2*dt - 4.905*dt**2], hand_age_ms=33.3,
+                             pose_checked=i < 3, hand_pending=3 <= i < 9))
+        self.inputs.take.side_effect = frame
+        self.tracker.update.side_effect = rows
+        self.tracker.pose_ms = [28., 32.]
+        create = self.enterContext(patch.object(observer, "AsyncAppleTracker", return_value=self.tracker))
+        summary = self.run_loop(headless=True, seconds=.43, async_pose=True)
+        create.assert_called_once()
+        observer.AppleTracker.assert_not_called()
+        self.tracker.close.assert_called_once()
+        self.assertTrue(summary["async_pose"])
+        self.assertEqual(summary["pose_ms"]["p50"], 30.)
+        with (self.data / "decisions.csv").open() as f:
+            reader = csv.DictReader(f)
+            self.assertEqual(reader.fieldnames[-2:], ["hand_age_ms", "replayed"])
+            recorded = list(reader)
+        self.assertEqual([r["replayed"] for r in recorded], ["0"]*9+["9"]+["0"]*4)
+        self.assertEqual([r["prediction_status"] for r in recorded][8:10], ["idle", "confirmed"])
+        output = self.out / "replay.csv"
+        replay(self.out, output)
+        with output.open() as f:
+            for a, b in zip(csv.DictReader(f), recorded, strict=True):
+                self.assertEqual(a["status"], b["prediction_status"])
+                for key in ("samples", "stable", "target_x_m", "target_y_m", "target_z_m",
+                            "contact_s", "remaining_ms", *observer.MOTION_FIELDS):
+                    self.assertEqual(a[key], b[key], key)
+        # The same recording also shows the result without the recovered points.
+        self.assertEqual(replay(self.out)["confirmed"], 5)
+        self.assertEqual(replay(self.out, release_cue=False)["confirmed"], 0)
+
+    def test_contact_fit_confirms_while_held_and_replays(self):
+        """The wrist evidence never arrives. Free fall alone must reach the overlay and the CSV."""
+        scene = geometry()
+        scene["T_base_tcp"][0, 3] = .30
+        scene["object"]["drag_per_s"] = 0.
+        write_yaml(self.out / "pose.yml", scene)
+        camera, k = np.asarray(scene["T_base_color"], float), (909.5, 908.8, 654.1, 367.8)
+        bgr = np.zeros((720, 1280, 3), np.uint8)
+        ticks = iter(range(14))
+
+        def frame():
+            stamp = START + next(ticks)*33_333_333
+            self.node.get_clock.return_value.now.return_value.nanoseconds = stamp + 30_000_000
+            return stamp, bgr, None, k
+
+        rows = []
+        for i in range(14):
+            dt = i/30-.55
+            p = np.array([.302, .27-3*dt, .55-1.2*dt-4.905*dt**2])
+            x, y, z = camera[:3, :3].T @ (p-camera[:3, 3])
+            u, v = k[0]*x/z+k[2], k[1]*y/z+k[3]
+            rows.append(dict(HELD, source="NanoTrack", apple=(u-15, v-15, u+15, v+15, .9),
+                             xyz=None if i == 7 else p.tolist()))
+        self.inputs.take.side_effect = frame
+        self.tracker.update.side_effect = rows
+        summary = self.run_loop(headless=True, seconds=.43, contact_fit=True)
+        self.assertTrue(summary["contact_fit"])
+        self.assertEqual(self.tracker.max_range_m, observer.MAX_CANDIDATE_M)
+        with (self.data / "decisions.csv").open() as f:
+            recorded = list(csv.DictReader(f))
+        last = recorded[-1]
+        self.assertEqual((last["state"], last["prediction_status"]), ("flight", "confirmed"))
+        self.assertAlmostEqual(float(last["target_x_m"]), .302, places=4)
+        self.assertAlmostEqual(float(last["target_z_m"]), .55, places=4)
+        output = self.out / "replay.csv"
+        replayed = replay(self.out, output)
+        self.assertEqual(len(replayed["confirmations"]), 1)
+        with output.open() as f:
+            for a, b in zip(csv.DictReader(f), recorded, strict=True):
+                self.assertEqual(a["status"], b["prediction_status"])
+                for key in ("samples", "stable", "target_x_m", "target_z_m", "contact_s", *observer.MOTION_FIELDS):
+                    self.assertEqual(bool(a[key]), bool(b[key]), key)
+                    if a[key] != b[key]:
+                        self.assertAlmostEqual(float(a[key]), float(b[key]), places=6, msg=key)
+        self.assertEqual(replay(self.out, contact_fit=False)["confirmed"], 0)
 
     def test_mouse_and_keyboard_requests_run_before_next_update(self):
         self.inputs.take.side_effect = [(START + i * 10_000_000, None, None, None) for i in range(6)]

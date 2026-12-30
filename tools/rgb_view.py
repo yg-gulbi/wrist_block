@@ -149,7 +149,7 @@ def _motion(motion, *, live=False):
     tcp_only = not live and "tcp_preview" in motion
     if live:
         active = motion.get("armed", False) and status in (
-            "following", "holding", "moving", "blocking", "aligned")
+            "following", "holding", "moving", "blocking", "tracking", "finished", "aligned")
         need, left = motion.get("need_ms"), motion.get("left_ms")
     else:
         active = ((not tcp_only and phase == "held" and status in ("following", "holding")) or

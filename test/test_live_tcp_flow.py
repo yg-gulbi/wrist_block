@@ -9,6 +9,7 @@ from threading import Event
 import numpy as np
 
 import test_live_observe as fixtures
+from test_contact_track import Servo
 from test_live_follow import Robot, POS
 import live_observe as live
 from follow_demo import geometry
@@ -44,7 +45,7 @@ class TestLiveTCPFlow(unittest.TestCase):
         self.enterContext(patch.object(live, "LiveFollow", side_effect=create))
         self.enterContext(patch.object(live, "FlightPredictor", FlightPredictor))
 
-    def loop(self, samples, keys, *, auto=False):
+    def loop(self, samples, keys, *, auto=False, **options):
         h = self.h
         h.cv.waitKey.side_effect = [*keys, ord("q")]
         seq = iter(samples)
@@ -52,7 +53,8 @@ class TestLiveTCPFlow(unittest.TestCase):
 
         def detect(t, bgr, depth, k, *, pose=None):
             self.latest_pose = pose
-            search = live.AppleTracker.call_args.kwargs["search"]
+            create = live.AsyncAppleTracker if options.get("async_pose") else live.AppleTracker
+            search = create.call_args.kwargs["search"]
             row = dict(next(seq))
             uv = search.project(t, row["track_id"], h.tracker.base_color,
                                 (400., 400., 320., 240.), (480, 640))
@@ -66,7 +68,7 @@ class TestLiveTCPFlow(unittest.TestCase):
 
         h.tracker.update.side_effect = detect
         rc = live.observe_live(h.model, h.geometry, h.out, self.robot, block=True, tcp_only=True,
-                               auto_arm_once=auto)
+                               auto_arm_once=auto, **options)
         self.assertEqual(rc, 0)
         self.summary = json.loads((h.data / "summary.json").read_text())
         with (h.data / "decisions.csv").open() as f:
@@ -300,6 +302,77 @@ class TestLiveTCPFlow(unittest.TestCase):
         self.assertTrue(self.control.guard.closed)
         self.assertFalse(self.robot.moves)
 
+    def late_throw(self):
+        """The release is confirmed on the eighth flight exposure."""
+        held = dict(fixtures.HELD, xyz=[.382, 1.64, .55], hand_age_ms=33.3)
+        windup = [dict(held, xyz=[.382, y, .55]) for y in (1.60, 1.50, 1.43)]
+        arc = [dict(row, hand_age_ms=66.7) for row in self.arc(start_index=9)]
+        for row in arc[:7]:
+            row.update(state="held", pose_checked=False, hand_pending=True)
+        return [held]*6 + windup + arc
+
+    def test_late_release_recovers_measured_points_and_moves_once(self):
+        """AS-06. Same command as with immediate evidence, on the frame of the confirmation."""
+        tracker = self.enterContext(patch.object(live, "AsyncAppleTracker", return_value=self.h.tracker))
+        self.h.tracker.pose_ms = [30., 40.]
+        self.h.model = Mock()
+        order = Mock()
+        order.attach_mock(self.h.tracker.close, "worker")
+        self.robot.close = order.driver
+        samples = self.late_throw()
+        rows = self.loop(samples, [-1]*len(samples), auto=True, async_pose=True)
+        self.assertEqual([r["live_status"] for r in rows[5:18]],
+                         ["holding"]*2+["throwing"]*9+["blocking", "aligned"])
+        self.assertTrue(all(r["dispatch_count"] == "0" for r in rows[:16]))
+        self.assertEqual([r["replayed"] for r in rows[15:18]], ["0", "10", "0"])
+        self.assertEqual(rows[16]["prediction_status"], "confirmed")
+        self.assertEqual((rows[0]["hand_age_ms"], rows[16]["hand_age_ms"]), ("33.3", "66.7"))
+        (target, blocking), = self.robot.moves
+        self.assertTrue(blocking)
+        np.testing.assert_allclose(target, POS + [2., 0., 0., 0., 0., 0.], atol=.001)
+        self.assertEqual((self.summary["dispatch_count"], self.summary["arming_attempts"]), (1, 1))
+        self.assertTrue(self.summary["async_pose"])
+        self.assertEqual(self.summary["pose_ms"]["p50"], 35.)
+        self.h.model.pose.assert_not_called()
+        live.AppleTracker.assert_not_called()
+        self.assertIs(tracker.call_args.args[0], self.h.model)
+        # Motion is already closed when the worker and the driver are released.
+        self.assertEqual([c[0] for c in order.mock_calls], ["worker", "driver"])
+        self.assertTrue(self.control.guard.closed)
+
+    def test_without_the_option_the_same_late_release_cannot_move(self):
+        rows = self.loop(self.late_throw(), [-1]*21, auto=True)
+        self.assertNotIn("replayed", rows[0])
+        self.assertNotIn("async_pose", self.summary)
+        self.assertNotIn("confirmed", [r["prediction_status"] for r in rows])
+        self.assertFalse(self.robot.moves)
+
+    def test_worker_failure_stops_before_a_move(self):
+        self.enterContext(patch.object(live, "AsyncAppleTracker", return_value=self.h.tracker))
+        self.h.tracker.pose_ms = []
+        samples = iter(self.late_throw()[:12])
+
+        def update(*args):
+            row = next(samples, None)
+            if row is None:
+                raise RuntimeError("Pose worker failed: device lost")
+            return row
+
+        self.h.cv.waitKey.return_value = -1
+        self.h.tracker.update.side_effect = update
+        with self.assertRaisesRegex(RuntimeError, "device lost"):
+            live.observe_live(self.h.model, self.h.geometry, self.h.out, self.robot, block=True,
+                              tcp_only=True, auto_arm_once=True, async_pose=True)
+        self.h.tracker.close.assert_called_once()
+        self.assertTrue(self.control.guard.closed)
+        self.assertFalse(self.robot.moves)
+
+    def test_asynchronous_pose_requires_the_automatic_throw(self):
+        with self.assertRaisesRegex(ValueError, "automatic single throw"):
+            live.observe_live(self.h.model, self.h.geometry, self.h.out, self.robot, block=True,
+                              tcp_only=True, async_pose=True)
+        self.h.ros.create_node.assert_not_called()
+
     def test_no_automatic_restart_or_queued_key_after_rgbd_outage(self):
         def receive():
             if self.h.index == 6:
@@ -317,3 +390,67 @@ class TestLiveTCPFlow(unittest.TestCase):
         self.assertEqual(len(self.summary["rgbd_gaps"]), 1)
         self.assertIsNotNone(self.summary["rgbd_gaps"][0]["resumed_ns"])
         self.assertFalse(self.robot.moves)
+
+    def test_contact_tracking_streams_goals_and_stops(self):
+        """Real loop, estimator and controller. The camera moves with a servo that has delay and limits."""
+        h, robot = self.h, Servo()
+        robot.close = Mock()
+        robot.now = fixtures.START-1
+        robot.history = [(robot.now, robot.q.copy())]
+        h.inputs.at.side_effect = robot.at
+        h.inputs.latest_joints.side_effect = robot.latest_joints
+        h.driver = robot
+        live.FollowDriver.return_value = robot
+        self.enterContext(patch.object(live, "AsyncAppleTracker", return_value=h.tracker))
+        h.tracker.pose_ms = [30.]
+        period, f, size = 16_666_667, 606., (848, 480)
+        release, flight = 12*period*1e-9, .60
+        hand, end = np.array([.38, 2.0, .45]), np.array([.44, .27, .58])
+        v = (end-hand)/flight+np.array([0., 0., 4.905*flight])
+        keys = [-1]*54
+
+        def frame():
+            stamp = fixtures.START+h.index*period
+            robot.advance(stamp+30_000_000)
+            h.clock.now.return_value.nanoseconds = robot.now
+            h.index += 1
+            return stamp, np.zeros((size[1], size[0], 3), np.uint8), object(), (f, f, 424., 240.)
+
+        def detect(s, bgr, depth, k):
+            t = s-release
+            point = hand if t <= 0 else hand+v*t+np.array([0., 0., -4.905*t*t])
+            camera = h.tracker.base_color
+            q = camera[:3, :3].T @ (point-camera[:3, 3])
+            state = (dict(state="held", at_hand=True, pose_checked=True) if t <= 0 else
+                     dict(state="held", at_hand=False, hand_pending=True, pose_checked=False) if t < .17 else
+                     dict(state="separated", at_hand=False))
+            uv, r = f*q[:2]/q[2]+[424., 240.], f*.04/max(q[2], .05)
+            if q[2] < .2 or not np.all((uv > r) & (uv < np.array(size)-r)):
+                return dict(fixtures.HELD, state="track_lost", track_id=None, apple=None, xyz=None, source=None,
+                            at_hand=None, in_view=None)
+            return dict(fixtures.HELD, apple=(*(uv-r), *(uv+r), .9), xyz=point.tolist(), **state)
+
+        h.inputs.take.side_effect = frame
+        h.tracker.update.side_effect = detect
+        h.cv.waitKey.side_effect = [*keys, ord("q")]
+        self.assertEqual(live.observe_live(h.model, h.geometry, h.out, robot, block=True, tcp_only=True,
+                                           auto_arm_once=True, async_pose=True, track_contact=(450., 5000., 40.)), 0)
+        self.assertTrue(live.FollowDriver.call_args.kwargs["stream"])
+        with (h.data / "decisions.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertTrue(all(None not in row and None not in row.values() for row in rows))
+        summary = json.loads((h.data / "summary.json").read_text())
+        statuses = [row["live_status"] for row in rows]
+        self.assertGreater(statuses.count("tracking"), 10, statuses)
+        self.assertEqual(statuses[statuses.index("finished")+1:], ["disarmed"]*(len(rows)-statuses.index("finished")-1))
+        self.assertGreater(len(robot.goals), 10)
+        self.assertEqual((summary["dispatch_count"], robot.stops, robot.moves), (1, 1, []))
+        self.assertEqual(summary["track_contact"], dict(speed_mm_s=450., accel_mm_s2=5000., delay_ms=40.))
+        self.assertTrue(any(row["estimate_x_m"] for row in rows))
+        np.testing.assert_allclose(1000*robot.q[:3], [60., 0., 30.], atol=10.)
+
+    def test_contact_tracking_requires_asynchronous_pose(self):
+        with self.assertRaisesRegex(ValueError, "asynchronous"):
+            live.observe_live(self.h.model, self.h.geometry, self.h.out, self.robot, block=True,
+                              tcp_only=True, auto_arm_once=True, track_contact=(50., 250., 80.))
+        self.h.ros.create_node.assert_not_called()

@@ -202,6 +202,26 @@ class TestFollowDriver(unittest.TestCase):
             self.clients["MoveStop"].call_async.assert_called_once()
             self.assertLess(self.time, 1.)
 
+    def test_goal_stream_is_optional_and_needs_a_listening_driver(self):
+        self.node.create_publisher.assert_not_called()
+        with self.assertRaisesRegex(RuntimeError, "not enabled"):
+            self.robot.stream(POS, 50., 250.)
+        messages = Record(ServolStream=Record)
+        with patch.dict(sys.modules, {"dsr_msgs2.msg": messages}):
+            publisher = self.node.create_publisher.return_value
+            publisher.get_subscription_count.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, "servol_stream"):
+                driver.FollowDriver(self.node, stream=True)
+            publisher.get_subscription_count.return_value = 1
+            robot = driver.FollowDriver(self.node, stream=True)
+            self.addCleanup(robot.close)
+        self.assertEqual(self.node.create_publisher.call_args.args[1], "/dsr01/dsr_controller2/servol_stream")
+        robot.stream(POS, 50., 250.)
+        self.assertEqual(vars(publisher.publish.call_args.args[0]),
+                         dict(pos=POS, vel=[50., 5.], acc=[250., 20.], time=0.))
+        with self.assertRaises(ValueError):
+            robot.stream([float("nan")]*6, 50., 250.)
+        publisher.publish.assert_called_once()
 
 if __name__ == "__main__":
     unittest.main()

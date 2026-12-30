@@ -6,17 +6,20 @@ from contextlib import ExitStack, contextmanager
 import csv
 import json
 import signal
-from time import monotonic, perf_counter
+from time import monotonic, perf_counter, sleep
 
 import cv2
 import numpy as np
 
 from center_follow import CenterFollow
+from contact_fit import ContactPredictor
+from contact_track import ContactTrack, rehearse
 from follow_driver import FollowDriver
 from live_follow import BLOCK, LiveFollow
-from rgb_flight import FlightPredictor, MAX_AGE_MS
+from rgb_async import AsyncAppleTracker
+from rgb_flight import FlightPredictor, MAX_AGE_MS, ReplayPredictor
 from rgb_input import Inputs
-from rgb_observe import MEASUREMENT_FIELDS, measurement_row, percentiles
+from rgb_observe import MAX_CANDIDATE_M, MEASUREMENT_FIELDS, measurement_row, percentiles
 from rgb_track import AppleTracker
 from rgb_view import draw
 from tcp_display import LatestOverlay
@@ -48,8 +51,38 @@ def interruptible():
             signal.signal(sig, handler)
 
 
+def rehearse_live(measured, out, arm, limits):
+    """Contact moves without an apple. Same driver, limits and stop guard as with one."""
+    import rclpy
+
+    data = out / "data"
+    data.mkdir(parents=True)
+    with interruptible(), ExitStack() as stack:
+        service = rclpy.create_node("wrist_follow_service", enable_rosout=False, start_parameter_services=False)
+        stack.callback(service.destroy_node)
+        driver = FollowDriver(service, stream=True)
+        stack.callback(driver.close)
+        node = rclpy.create_node("wrist_live_rgb", enable_rosout=False, start_parameter_services=False)
+        stack.callback(node.destroy_node)
+        inputs = stack.enter_context(LatestInputs(node, measured["joint_reference"]))
+        deadline = monotonic()+2.
+        while inputs.joint_ns == 0:
+            if monotonic() > deadline:
+                raise RuntimeError("No joint states")
+            sleep(.02)
+        control = ContactTrack(measured, arm, driver, inputs, lambda: node.get_clock().now().nanoseconds,
+                               speed_mm_s=limits[0], accel_mm_s2=limits[1], delay_ms=limits[2])
+        stack.callback(control.close)
+        rehearse(control, data)
+    return 0
+
+
 def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_only=False,
-                 auto_arm_once=False):
+                 auto_arm_once=False, async_pose=False, track_contact=None):
+    if track_contact is not None and not async_pose:
+        raise ValueError("Contact tracking requires the automatic throw with asynchronous pose")
+    if async_pose and not auto_arm_once:
+        raise ValueError("Asynchronous pose requires the automatic single throw mode")
     if auto_arm_once and not tcp_only:
         raise ValueError("Automatic single throw requires TCP-only mode")
     if tcp_only and (not block or center_mode):
@@ -63,7 +96,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
     statuses, states = Counter(), Counter()
     dispatch_count, stale_by_stage = 0, Counter()
     ages = []
-    inputs = control = search = overlay = None
+    inputs = control = search = overlay = tracker = None
     latency = dict(pair=[], queue=[], decision=[])
     recovered = initial_recoveries = 0
     first_ready = False
@@ -80,7 +113,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
             service = rclpy.create_node("wrist_follow_service", enable_rosout=False,
                                         start_parameter_services=False)
             stack.callback(service.destroy_node)
-            driver = FollowDriver(service)
+            driver = FollowDriver(service, stream=True) if track_contact is not None else FollowDriver(service)
             stack.callback(driver.close)
             node = rclpy.create_node("wrist_live_rgb", enable_rosout=False, start_parameter_services=False)
             stack.callback(node.destroy_node)
@@ -88,13 +121,19 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 raise RuntimeError("Physical follow requires a system clock")
             if auto_arm_once:
                 inputs = stack.enter_context(LatestInputs(node, measured["joint_reference"]))
-                pose_pool = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="tcp-pose"))
+                if not async_pose:
+                    pose_pool = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="tcp-pose"))
                 overlay = LatestOverlay(draw)
                 stack.callback(overlay.close)
             else:
                 inputs = Inputs(node, measured["joint_reference"], moving=True)
             search = BallSearch(filtered=auto_arm_once) if tcp_only else None
-            if tcp_only:
+            if async_pose:
+                tracker = AsyncAppleTracker(models, measured, search=search)
+                stack.callback(tracker.close)
+                if track_contact is not None:
+                    tracker.max_range_m = MAX_CANDIDATE_M
+            elif tcp_only:
                 tracker = AppleTracker(models, measured, search=search, batch_search=auto_arm_once)
             else:
                 tracker = AppleTracker(models, measured)
@@ -132,6 +171,10 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 tcp_columns.extend(("pair_age_ms", "queue_ms", "overwritten", "search_batches",
                                     "same_frame_fk", "block_speed_mm_s", "block_accel_mm_s2", "block_plan_ms",
                                     "block_feedback_ms"))
+            if async_pose:
+                tcp_columns.extend(("hand_age_ms", "replayed"))
+            if track_contact is not None:
+                tcp_columns.extend(("estimate_x_m", "estimate_z_m", "estimate_left_ms"))
             log.writerow(FIELDS + tcp_columns)
             if center_mode:
                 checker_node = rclpy.create_node("wrist_center_checker", enable_rosout=False,
@@ -142,6 +185,12 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 control = CenterFollow(measured, arm, driver, inputs, now, checker=checker, drain=drain)
                 instructions = ("CENTER HELD | wrist steps <=1.25 deg at 5 deg/s, "
                                 "15 deg maximum from +Y. No flight move.")
+            elif track_contact is not None:
+                speed, accel, delay = track_contact
+                control = ContactTrack(measured, arm, driver, inputs, now, drain=drain,
+                                       speed_mm_s=speed, accel_mm_s2=accel, delay_ms=delay)
+                instructions = ("TRACK CONTACT | Fixed Y and wrist. After release the arm moves to the estimated "
+                                f"contact, up to {speed:.0f} mm/s, {accel:.0f} mm/s^2, 100 mm. Stops before contact.")
             elif tcp_only:
                 control = LiveFollow(measured, arm, driver, inputs, now, block=True, tcp_only=True,
                                      throw_transition=auto_arm_once, drain=drain)
@@ -154,7 +203,9 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
             # Registered last: stop before closing file, window, clients or ROS.
             stack.callback(control.close)
             if tcp_only:
-                predictor = FlightPredictor(dict(measured, face=control.face, normal=control.normal))
+                predictor = (ContactPredictor if track_contact is not None else
+                             ReplayPredictor if async_pose else FlightPredictor)(
+                    dict(measured, face=control.face, normal=control.normal))
             activation = ("DISARMED. R prepares one throw after six stable HELD frames. " if tcp_only
                           else "Automatic follow after six stable HELD frames. ")
             if auto_arm_once:
@@ -249,6 +300,9 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                     age = (now()-stamp)*1e-6
                 else:
                     stamp_s = stamp/1e9
+                    if track_contact is not None:
+                        result.update(k=k, image_size=(bgr.shape[1], bgr.shape[0]))
+                        predictor.camera = tracker.base_color
                     fit = predictor.update(stamp_s, result, (now()-stamp)*1e-6)
                     age = (now()-stamp)*1e-6
                     fit = predictor.finish(fit, stamp_s, age)
@@ -333,6 +387,11 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                               calls, int(control.same_frame_fk))
                     extra += ((profile.speed_mm_s, profile.accel_mm_s2, profile.duration_s*1000,
                                control.feedback_s*1000) if profile is not None else (None, None, None, None))
+                    if async_pose:
+                        extra += (result.get("hand_age_ms"), fit.get("replayed", 0))
+                    if track_contact is not None:
+                        at = fit.get("estimate")
+                        extra += ((at[0], at[2], (fit["estimate_s"]-stamp_s)*1000-age) if at else (None, None, None))
                     for name, value in (("pair", inputs.pair_age_ms), ("queue", inputs.queue_ms),
                                         ("decision", decision_age)):
                         latency[name].append(value)
@@ -391,6 +450,11 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                            overwritten=inputs.overwritten if inputs is not None else 0,
                            overlay_skipped=overlay.skipped if overlay is not None else 0,
                            latency_ms={k: percentiles(v) for k, v in latency.items()})
+        if async_pose:
+            if track_contact is not None:
+                summary.update(track_contact=dict(speed_mm_s=track_contact[0], accel_mm_s2=track_contact[1],
+                                                  delay_ms=track_contact[2]))
+            summary.update(async_pose=True, pose_ms=percentiles(tracker.pose_ms if tracker is not None else []))
         if center_mode:
             summary.update(dispatch_count=dispatch_count, stale_by_stage=stale_by_stage)
         (data / "summary.json").write_text(json.dumps(summary, indent=2)+"\n", encoding="utf-8")

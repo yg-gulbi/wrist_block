@@ -81,6 +81,14 @@ def wrist_groups(people, wrists):
             yield person, hands, reach
 
 
+def wrist_range(wrist, depth):
+    """Median depth in metres on the wrist, or None without enough valid pixels."""
+    x, y = (round(v) for v in wrist[:2])
+    sample = depth[max(0, y-5):y+6, max(0, x-5):x+6]
+    valid = sample[sample > 0]
+    return np.median(valid)*.001 if valid.size >= 30 else None
+
+
 def in_observation(point, origin, normal, limits):
     """RGB volume in plane coordinates. Points and origin use base metres."""
     delta = np.asarray(point) - origin
@@ -94,6 +102,7 @@ def in_observation(point, origin, normal, limits):
 class AppleTracker:
     """Acquire near a visible wrist. Follow a fixed visual exemplar independently."""
     max_gap = .120
+    max_range_m = None  # Optional limit for new candidates, along the plane normal.
 
     def __init__(self, models, geometry, *, wrist_camera=None, search=None, batch_search=False):
         self.models = models
@@ -131,6 +140,13 @@ class AppleTracker:
         self.locked = self.detached = False
         self.last_pose = None
 
+    def beyond_range(self, box, bgr, depth, k):
+        """A measured candidate far behind the throwing area. Missing depth never rejects."""
+        if self.max_range_m is None:
+            return False
+        xyz = measure(box, bgr, depth, k, self.base_color, self.radius)
+        return xyz is not None and (xyz-self.origin) @ self.normal > self.max_range_m
+
     def in_view(self, point):
         return in_observation(point, self.origin, self.normal, self.limits)
 
@@ -156,10 +172,8 @@ class AppleTracker:
         # Use depth only to compare ranges of objects already localized by RGB.
         if self.last_depth - z < .35 * (stamp - self.stamp):
             return False
-        x, y = (round(v) for v in wrist[:2])
-        sample = depth[max(0, y-5):y+6, max(0, x-5):x+6]
-        valid = sample[sample > 0]
-        return valid.size >= 30 and np.median(valid)*.001 - z > .20
+        distance = wrist_range(wrist, depth)
+        return distance is not None and distance - z > .20
 
     def detect(self, bgr, roi, near, result):
         """Evaluate one bounded ROI, retrying small red regions at a larger scale."""
@@ -275,21 +289,25 @@ class AppleTracker:
                 return hand, reach
         return None, 0.
 
-    def acquire(self, stamp, bgr, depth, k, groups, result):
+    def searches(self, groups, shape):
+        """One bounded area per person, with the wrist gate for its detections."""
+        def search(hands, reach):
+            roi = region(hands, 1.45*reach, shape)
+            return roi, lambda p: any(np.linalg.norm(p-w[:2]) <= reach for w in hands)
+
+        return [search(hands, reach) for _, hands, reach in groups]
+
+    def acquire(self, stamp, bgr, depth, k, groups, result, *, candidates=None):
         choices = []
         point, self.click = self.click, None
         source = "click" if point is not None else "YOLO"
 
-        def search(hands, reach):
-            roi = region(hands, 1.45*reach, bgr.shape)
-            return roi, lambda p: any(np.linalg.norm(p-w[:2]) <= reach for w in hands)
-
-        searches = [search(hands, reach) for _, hands, reach in groups]
+        searches = self.searches(groups, bgr.shape)
         result["rois"] = [roi for roi, _ in searches]
         if len(groups) == 1:
             result["roi"] = result["rois"][0]
         batch = getattr(self.models, "apples_batch", None) if self.batch_search and point is None else None
-        if batch is not None:
+        if batch is not None and candidates is None:
             candidates = self._detect_regions(bgr, searches, result, batch=batch)
         for i, (owner, hands, reach) in enumerate(groups):
             roi, near = searches[i]
@@ -301,11 +319,13 @@ class AppleTracker:
                     result["selection"] = "no_red"
                     continue
                 boxes = [box]
-            elif batch is not None:
+            elif candidates is not None:
                 boxes = candidates[i]
             else:
                 boxes = self.detect(bgr, roi, near, result)
             for box in boxes:
+                if self.beyond_range(box, bgr, depth, k):
+                    continue
                 hand = min(hands, key=lambda w: np.linalg.norm(center(box)-w[:2]))
                 choices.append((box, owner, hand, reach, roi))
 
@@ -342,10 +362,13 @@ class AppleTracker:
             self.votes += 2 if box[4] >= .45 else 1
         if source == "click":
             result["selection"] = "captured"
-        if source == "click" or (self.hits >= 6 and self.votes >= 2 and stamp-self.first[0] >= .100):
+        self.confirm(stamp, clicked=source == "click")
+        return box, source, hand, reach
+
+    def confirm(self, stamp, *, clicked=False):
+        if clicked or (self.hits >= 6 and self.votes >= 2 and stamp-self.first[0] >= .100):
             self.locked = True
             self.serial += 1
-        return box, source, hand, reach
 
     def follow(self, stamp, bgr, groups, result, k):
         dt = stamp-self.stamp
@@ -381,15 +404,30 @@ class AppleTracker:
         hand, reach = self.same_hand(groups)
         return box, source, hand, reach
 
-    def update(self, stamp, bgr, depth, k, *, pose=None):
+    def moved(self, pos, z, size):
+        """Moving the wrist away from a stationary apple is not a throw."""
+        if self.held_point is None:
+            return False
+        previous, previous_z = self.held_point
+        return (np.linalg.norm(pos-previous) > .25*size or
+                (z is not None and previous_z is not None and previous_z-z > .02))
+
+    def begin(self, stamp):
+        """Empty result for this exposure, and whether the preceding track has expired."""
         result = dict(state="waiting_person", people=[], wrists=[], roi=None, rois=[], apple=None,
                       source="", detector="", xyz=None, trail=[], predicted=None, track_id=None,
                       at_hand=False, in_view=None, pose_checked=False, zoom_count=0,
                       raw_apple_count=0, red_apple_count=0, search_batches=0)
-        if self.stamp is not None and (not 0 < stamp-self.stamp <= self.max_gap or
-                                       stamp-self.last_seen > self.max_gap):
+        expired = self.stamp is not None and (not 0 < stamp-self.stamp <= self.max_gap or
+                                              stamp-self.last_seen > self.max_gap)
+        if expired:
             result["state"] = "track_lost" if self.locked else "waiting_ball"
             self.reset()
+        return result, expired
+
+    def update(self, stamp, bgr, depth, k, *, pose=None):
+        result, expired = self.begin(stamp)
+        if expired:
             return result
         groups = []
         # A separation cue used to disable the pose detector until track loss.
@@ -418,12 +456,7 @@ class AppleTracker:
             if at_hand:
                 self.detached = False
             if not self.detached:
-                # Moving the wrist away from a stationary apple is not a throw.
-                moved = False
-                if self.held_point is not None:
-                    previous, previous_z = self.held_point
-                    moved = (np.linalg.norm(pos-previous) > .25*diameter(box) or
-                             (z is not None and previous_z is not None and previous_z-z > .02))
+                moved = self.moved(pos, z, diameter(box))
                 self.separated = self.separated + 1 if hand is not None and not at_hand and moved else 0
                 if self.separated >= 2 and source != "template":
                     self.detached = True

@@ -8,7 +8,7 @@ import unittest
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
-from rgb_flight import FlightPredictor, PreviewPredictor
+from rgb_flight import FlightPredictor, PreviewPredictor, ReplayPredictor
 
 
 def geometry():
@@ -83,6 +83,91 @@ class TestPreviewCue(unittest.TestCase):
             fit = model.update(i/30, row, 50.)
             self.assertIsNone(fit["target"])
         self.assertEqual(fit["status"], "non_ballistic")
+
+
+class TestLateSeparation(unittest.TestCase):
+    """AS-04. Measured points kept until the hand evidence confirms the release."""
+
+    def run_both(self, rows, dt=1/30):
+        models = FlightPredictor(geometry()), ReplayPredictor(geometry())
+        return [[m.update(i*dt, dict(row), 40.) for m in models] for i, row in enumerate(rows)]
+
+    def test_confirms_at_once_and_then_agrees_with_the_unchanged_rules(self):
+        noise = np.random.default_rng(3).normal(0., .0005, (12, 3))
+        for hand in (True, False):  # evidence of an earlier exposure, or still pending
+            rows = [observation(i/30, contact=.60) for i in range(12)]
+            for row, error in zip(rows, noise):
+                row["xyz"] = row["xyz"]+error
+            for row in rows[:8]:
+                row.update(state="held", at_hand=hand)
+            before, after = zip(*self.run_both(rows))
+            self.assertTrue(all(f["status"] == "idle" and f["target"] is None for f in after[:8]))
+            self.assertEqual((after[8]["status"], after[8]["replayed"]), ("confirmed", 8))
+            self.assertNotIn("confirmed", [f["status"] for f in before])
+            np.testing.assert_allclose(after[8]["target"], [.38, .23, .55], atol=.006)
+            self.assertTrue(all("replayed" not in f for f in after[9:]))
+
+    def test_same_contact_once_the_unchanged_rules_confirm(self):
+        rng = np.random.default_rng(5)
+        rows = [observation(i/60, contact=.45) for i in range(24)]
+        for row in rows:
+            row["xyz"] = row["xyz"]+rng.normal(0., .0015, 3)
+        for row in rows[:9]:
+            row.update(state="held", at_hand=False)
+        compared = 0
+        for before, after in self.run_both(rows, 1/60):
+            if before["status"] == "confirmed":
+                self.assertEqual(after["status"], "confirmed")
+                for key in ("target", "contact_s", "uncertainty_m", "velocity", "remaining_ms"):
+                    self.assertEqual(before[key], after[key], key)
+                compared += 1
+        self.assertGreater(compared, 3)
+
+    def test_carried_apple_still_needs_a_ballistic_arc(self):
+        rows = [observation(i/30, xyz=[.3, 1.5-.05*i, .6]) for i in range(16)]
+        for row in rows[:9]:
+            row.update(state="held", at_hand=True)
+        self.assertTrue(all(after["target"] is None for _, after in self.run_both(rows)))
+
+    def test_other_identity_old_points_and_gaps_are_not_joined(self):
+        def held(i, **changes):
+            return observation(i/30, contact=.75, state="held", **changes)
+
+        model = ReplayPredictor(geometry())
+        for i in range(8):
+            model.update(i/30, held(i, track_id=7), 40.)
+        fit = model.update(8/30, observation(8/30, contact=.75), 40.)
+        self.assertEqual((fit["samples"], fit.get("replayed")), (1, None))
+
+        model = ReplayPredictor(geometry())
+        for i in range(16):
+            model.update(i/30, held(i), 40.)
+        self.assertLessEqual(16/30-model.recent[0][0], model.HISTORY_S+1/30+1e-9)
+        self.assertLessEqual(model.update(16/30, observation(16/30, contact=.75), 40.)["replayed"], 10)
+        self.assertFalse(model.recent)
+
+        # A camera gap among the stored exposures discards the returning one and restarts, as usual.
+        model = ReplayPredictor(geometry())
+        for i in (0, 1, 2, 3, 6, 7):
+            model.update(i/30, held(i), 40.)
+        fit = model.update(8/30, observation(8/30, contact=.75), 40.)
+        self.assertEqual((fit["status"], fit["samples"], fit["replayed"]), ("collecting", 2, 6))
+
+        # A single missing depth is bridged by the existing return check, never filled in.
+        model = ReplayPredictor(geometry())
+        for i in range(8):
+            model.update(i/30, held(i, **(dict(xyz=None, in_view=None) if i == 4 else {})), 40.)
+        fit = model.update(8/30, observation(8/30, contact=.75), 40.)
+        self.assertEqual(fit["status"], "confirmed")
+        self.assertNotIn(4/30, [stamp for stamp, _ in model.samples])
+
+    def test_returned_to_hand_and_late_image(self):
+        model = ReplayPredictor(geometry())
+        for i in range(8):
+            model.update(i/30, observation(i/30, state="held"), 40.)
+        self.assertEqual(model.update(8/30, observation(8/30), 120.)["status"], "stale")
+        back = model.update(9/30, observation(9/30, state="held", at_hand=True), 40.)
+        self.assertEqual((back["status"], back["samples"], len(model.recent)), ("idle", 0, 1))
 
 
 class TestFlight(unittest.TestCase):

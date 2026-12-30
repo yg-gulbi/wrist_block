@@ -16,6 +16,7 @@ import yaml
 
 import prepare
 from check_workspace import Table
+from contact_track import ACCEL_MM_S2, DELAY_MS, SPEED_MM_S, check_limits
 from kinematics import Arm
 
 
@@ -24,6 +25,7 @@ RGB_HANDEYE = ROOT / "config/T_gripper2camera.npy"
 HOME = np.array([0., 0., 90., 0., 90., 0.])
 SPEED, ACCEL = 10., 20.  # Absolute, synchronous joint move. Degrees per s and per s².
 TOLERANCE = .10  # Maximum difference in degrees for each joint at a stop.
+MIN_CAMERA_HZ = 55.  # Of a nominal 60 Hz colour and depth stream.
 PATH_FIELDS = "j1_deg j2_deg j3_deg j4_deg j5_deg j6_deg x_mm y_mm z_mm nx ny nz".split()
 
 
@@ -275,7 +277,7 @@ def preflight_rgb(model_dir):
             raise FileNotFoundError(f"Missing or unreadable model: {path}")
 
 
-def preflight_follow():
+def preflight_follow(*, stream=False):
     """Resolve live dependencies before a turn. No controller is created here."""
     import dsr_msgs2.srv as services
     from follow_driver import ENDPOINTS
@@ -283,6 +285,8 @@ def preflight_follow():
     for service in ENDPOINTS:
         if not hasattr(services, service):
             raise ImportError(f"Missing dsr_msgs2.srv.{service} for live tracking")
+    if stream:
+        from dsr_msgs2.msg import ServolStream   # noqa: F401
     return observe_live
 
 
@@ -315,6 +319,22 @@ def capture_pose(node, handeye, table, *, rgb=False):
     return measured
 
 
+def check_rate(inputs, spin):
+    """Require 60 Hz synchronized RGB-D. A few lost exposures do not change the median."""
+    stamps = []
+    while len(stamps) < 31:
+        frame = inputs.take()
+        if frame is None:
+            spin()
+        else:
+            stamps.append(frame[0])
+    rate = 1e9/np.median(np.diff(stamps))
+    print(f"Camera {rate:.0f} Hz", flush=True)
+    if rate < MIN_CAMERA_HZ:
+        raise RuntimeError(f"Camera runs at {rate:.0f} Hz. 60 Hz is required. Restart it with "
+                           "rgb_camera.color_profile:=848x480x60 depth_module.depth_profile:=848x480x60")
+
+
 def check_camera(node, handeye, expected, *, rgb=False):
     """Check the actual streams and the predicted camera orientation before turning."""
     from rclpy.qos import qos_profile_sensor_data
@@ -338,12 +358,11 @@ def check_camera(node, handeye, expected, *, rgb=False):
     if rgb:
         from rgb_input import Inputs
         import rclpy
-        # Verify a real synchronized pair and the reference joints before any turn.
+        # Verify real synchronized pairs, their rate and the reference joints before any turn.
         probe = rclpy.create_node("wrist_rgb_probe")
         try:
             inputs = Inputs(probe, actual["joint_reference"])
-            while inputs.take() is None:
-                rclpy.spin_once(probe, timeout_sec=.01)
+            check_rate(inputs, lambda: rclpy.spin_once(probe, timeout_sec=.01))
         finally:
             probe.destroy_node()
     predicted = expected @ actual["T_tcp_depth"]
@@ -354,6 +373,13 @@ def check_camera(node, handeye, expected, *, rgb=False):
     return actual
 
 
+def separate_detection(args):
+    """Modes that can follow the apple at 60 Hz with hand and fruit detection on another thread."""
+    live = any(getattr(args, name, False) for name in ("follow_held", "center_held", "block_tcp"))
+    return not args.depth_only and bool(getattr(args, "auto_arm_once", False) or
+                                        (args.observe or args.move_from_home) and not live)
+
+
 def validate_follow(args):
     follow = getattr(args, "follow_held", False) is True
     block = getattr(args, "block", False) is True
@@ -361,6 +387,25 @@ def validate_follow(args):
     pad = getattr(args, "preview_pad_mm", None)
     if getattr(args, "auto_arm_once", False) and not getattr(args, "block_tcp", False):
         raise ValueError("--auto-arm-once requires --move-from-home --block-tcp")
+    track, limits = getattr(args, "track_contact", False), getattr(args, "track_limits", None)
+    rehearsal = getattr(args, "rehearse_contact", False)
+    if track and rehearsal:
+        raise ValueError("--track-contact cannot be combined with --rehearse-contact")
+    if track and (not getattr(args, "auto_arm_once", False) or getattr(args, "async_pose", None) is False):
+        raise ValueError("--track-contact requires --move-from-home --block-tcp --auto-arm-once with asynchronous pose")
+    if rehearsal and (not args.move_from_home or args.depth_only or follow or center or block or pad is not None
+                      or getattr(args, "block_tcp", False) or getattr(args, "smooth", None) is not None):
+        raise ValueError("--rehearse-contact requires --move-from-home and no other tracking options")
+    delay = getattr(args, "track_delay_ms", None)
+    if limits is not None or delay is not None:
+        if not (track or rehearsal):
+            raise ValueError("--track-limits and --track-delay-ms require --track-contact or --rehearse-contact")
+        check_limits(*(limits or (SPEED_MM_S, ACCEL_MM_S2)), DELAY_MS if delay is None else delay)
+    if getattr(args, "async_pose", None) and not separate_detection(args):
+        raise ValueError("--async-pose requires stationary RGB observation or "
+                         "--move-from-home --block-tcp --auto-arm-once")
+    if getattr(args, "contact_fit", False) and (not args.observe or args.depth_only):
+        raise ValueError("--contact-fit requires stationary RGB --observe")
     if getattr(args, "block_tcp", False) and (
             not args.move_from_home or args.observe or args.headless or args.depth_only
             or center or follow or block or getattr(args, "smooth", None) is not None
@@ -397,9 +442,18 @@ def run(args):
     follow, block, center = validate_follow(args)
     tcp_only = getattr(args, "block_tcp", False)
     auto_arm_once = getattr(args, "auto_arm_once", False)
-    live = follow or center or tcp_only
+    rehearsal = getattr(args, "rehearse_contact", False)
+    delay = getattr(args, "track_delay_ms", None)
+    limits = (*(getattr(args, "track_limits", None) or (SPEED_MM_S, ACCEL_MM_S2)), DELAY_MS if delay is None else delay)
+    live = follow or center or tcp_only or rehearsal
     table, target = load_setup(ROOT / "config/start_y.yml")
     preview = {}
+    fast = {}
+    if getattr(args, "async_pose", None) is not False and separate_detection(args):
+        fast["async_pose"] = True
+    preview.update(fast)
+    if getattr(args, "contact_fit", False):
+        preview["contact_fit"] = True
     if getattr(args, "preview_tcp", False):
         preview["preview_tcp"] = True
     if getattr(args, "preview_pad_mm", None) is not None:
@@ -461,7 +515,10 @@ def run(args):
                         handeye = RGB_HANDEYE
                     action = "HOME -> +Y (physical turn)" if at_home else "Already at +Y (no turn)"
                     print(f"STEP 0 | {action} | handeye {handeye}", flush=True)
-                    if auto_arm_once:
+                    if rehearsal:
+                        print("PHYSICAL startup, then four short PHYSICAL contact moves without an apple. "
+                              f"Up to {limits[0]:.0f} mm/s, {limits[1]:.0f} mm/s^2, 100 mm.", flush=True)
+                    elif auto_arm_once:
                         print("PHYSICAL startup, then ONE automatic TCP block after +Y and six stable "
                               "HELD frames. No key required. SPACE cancels in the live window.", flush=True)
                     elif tcp_only:
@@ -478,7 +535,7 @@ def run(args):
                         print("STEP 1-7 | Track the apple, then simulate TCP following and interception. No strike.", flush=True)
                 if not handeye:
                     raise ValueError("Specify the installed wrist calibration with --handeye or HAND_EYE")
-                if not args.headless and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
+                if not rehearsal and not args.headless and not (os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY")):
                     if live:
                         flag = "--block-tcp" if tcp_only else "--center-held" if center else "--follow-held"
                         raise RuntimeError(f"{flag} requires a display for the live controls")
@@ -486,7 +543,7 @@ def run(args):
                 if rgb:
                     preflight_rgb(args.model_dir)
                     if live:
-                        observe_live = preflight_follow()
+                        observe_live = preflight_follow(stream=rehearsal or getattr(args, "track_contact", False))
                 elif not os.access(observer, os.X_OK):
                     raise RuntimeError(f"Build the ROS observer first: {observer}")
             else:
@@ -523,10 +580,15 @@ def run(args):
                 log_position(out, "+Y RECHECKED", q, tcp)
         finally:
             node.destroy_node()
+        if rehearsal:
+            from live_observe import rehearse_live
+            return rehearse_live(measured, out, arm, limits)
         if center:
             return observe_live(models, measured, out, arm, block=False, center_mode=True)
         if tcp_only:
-            options = {"auto_arm_once": True} if auto_arm_once else {}
+            options = {"auto_arm_once": True, **fast} if auto_arm_once else {}
+            if getattr(args, "track_contact", False):
+                options["track_contact"] = limits
             return observe_live(models, measured, out, arm, block=True, tcp_only=True, **options)
         if follow:
             return observe_live(models, measured, out, arm, block=block)
@@ -570,6 +632,23 @@ def main():
     parser.add_argument("--auto-arm-once", action="store_true",
                         help="PHYSICAL --move-from-home --block-tcp only. After +Y, prepare one throw "
                              "without R. SPACE cancels. No automatic rearming")
+    parser.add_argument("--track-contact", action="store_true",
+                        help="With --move-from-home --block-tcp --auto-arm-once, PHYSICALLY move the TCP to the "
+                             "estimated contact while the apple flies, correcting it with every image")
+    parser.add_argument("--rehearse-contact", action="store_true",
+                        help="With --move-from-home, PHYSICALLY make four short contact moves without an apple. "
+                             "Measures command delay, speed and error. Keep people away")
+    parser.add_argument("--track-limits", nargs=2, type=float, metavar=("MM_S", "MM_S2"),
+                        help=f"speed and acceleration of contact moves, default {SPEED_MM_S:.0f} {ACCEL_MM_S2:.0f}")
+    parser.add_argument("--track-delay-ms", type=float,
+                        help=f"command delay from --rehearse-contact, default {DELAY_MS:.0f}. The arm rests before contact "
+                             "only if the real delay is not longer")
+    parser.add_argument("--async-pose", action=argparse.BooleanOptionalAction,
+                        help="Track at camera rate with pose and fruit detection on a separate thread. "
+                             "On by default for stationary RGB observation and --auto-arm-once")
+    parser.add_argument("--contact-fit", action="store_true",
+                        help="RGB --observe only. Find the contact from free fall, weighting pixel directions "
+                             "and depth separately. Never moves the arm")
     parser.add_argument("--block", action="store_true",
                         help="Also enable PHYSICAL blocking after release. Requires --follow-held")
     parser.add_argument("--headless", action="store_true", help="no observation window")
