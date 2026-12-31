@@ -149,7 +149,7 @@ def _motion(motion, *, live=False):
     tcp_only = not live and "tcp_preview" in motion
     if live:
         active = motion.get("armed", False) and status in (
-            "following", "holding", "moving", "blocking", "tracking", "finished", "aligned")
+            "following", "holding", "moving", "blocking", "tracking", "finished", "aligned", "returning")
         need, left = motion.get("need_ms"), motion.get("left_ms")
     else:
         active = ((not tcp_only and phase == "held" and status in ("following", "holding")) or
@@ -371,8 +371,12 @@ def draw(bgr, result, age_ms, processing_ms):
             prompt = "PAUSED / Hold still"
         elif tcp_only and armed and live.get("status") == "acquiring":
             prompt = "Hold still"
+        elif tcp_only and live.get("auto_wait") and live.get("start_in_s"):
+            prompt = f"START IN {live['start_in_s']:.0f} s"
+        elif tcp_only and live.get("auto_wait") and live.get("away"):
+            prompt = "RETURNING / Keep clear"
         elif tcp_only and live.get("auto_wait") and live.get("auto_arm_once"):
-            prompt = "AUTO ONCE"
+            prompt = "AUTO / Hold still" if live.get("auto_rearm") else "AUTO ONCE"
         elif tcp_only and live.get("last_stop") and not armed:
             prompt = live["last_stop"].replace("_", " ").upper() + " / R to arm"
         elif armed:

@@ -5,7 +5,6 @@ import csv
 from importlib.util import find_spec
 import os
 from pathlib import Path
-from shlex import quote
 import subprocess
 import sys
 from tempfile import mkdtemp
@@ -93,6 +92,7 @@ class Controller:
 
     READ_ENDPOINTS = {"motion/fkin", "motion/check_motion", "system/get_robot_state",
                       "system/get_robot_mode", "tcp/get_current_tcp", "aux_control/get_current_posj"}
+    MOTION_ENDPOINTS = {"motion/move_joint"}
 
     def __init__(self, node, allow_move=False):
         import dsr_msgs2.srv as services
@@ -102,7 +102,7 @@ class Controller:
         self.clients = {}
 
     def request(self, endpoint, service, timeout=2., **kwargs):
-        if endpoint not in self.READ_ENDPOINTS and not (self.allow_move and endpoint == "motion/move_joint"):
+        if endpoint not in self.READ_ENDPOINTS and not (self.allow_move and endpoint in self.MOTION_ENDPOINTS):
             raise RuntimeError("Motion disabled for this STEP 0 endpoint")
         import rclpy
         if endpoint not in self.clients:
@@ -165,50 +165,18 @@ def home_path(robot, arm, table, start):
     return path
 
 
-def preview_home(robot, arm, table, out, start, *, follow=False, block=False, center=False):
-    """Save only a preview. A separate command must supply the reviewed CSV."""
-    path = home_path(robot, arm, table, start)
-    review = out / "home.csv"
-    report(path, review)
-    print(f"Check only. No motion requested. Home path: {review}")
-    print("After checking the path and clearance on site, this command MOVES the arm to HOME only:")
-    print(f"./step123.sh --return-home {quote(str(review))}")
-    flags = " --center-held" if center else " --follow-held" if follow else ""
-    if block:
-        flags += " --block"
-    print("After HOME is confirmed, start the physical +Y turn separately with "
-          f"./step123.sh --move-from-home{flags}")
-
-
-def home_stage(robot, arm, table, out, reviewed=None):
-    """Check the current-to-home segment, or return to HOME only. Never turn here."""
+def home_stage(robot, arm, table, out, move):
+    """Sampled joint path from the current pose to HOME. Never turn here."""
     start = robot.stationary()
     if close_to(start, HOME):
         print("Already at manual home. No move requested.")
         return
-    if reviewed is None:
-        preview_home(robot, arm, table, out, start)
+    report(home_path(robot, arm, table, start), out / "home.csv")
+    if not move:
+        print("Check only. No motion requested. To MOVE home: ./step123.sh --return-home")
         return
-    with reviewed.open(newline="") as stream:
-        reader = csv.reader(stream)
-        if next(reader, None) != PATH_FIELDS:
-            raise ValueError("Expected a --check-home CSV")
-        prior = np.array(list(reader), dtype=float)
-    if (prior.ndim != 2 or prior.shape[1] != len(PATH_FIELDS) or len(prior) < 2 or
-            not np.isfinite(prior).all() or not np.array_equal(prior[-1, :6], HOME)):
-        raise ValueError("Invalid home check. Run ./step123.sh --check-home")
-    if not close_to(start, prior[0, :6]):
-        raise ValueError("Start differs from the checked pose. Run ./step123.sh --check-home again")
-    path = home_path(robot, arm, table, start)
-    # A saved check is only a reference. Neither the trajectory nor the command
-    # target is taken from the file. Recompute from the current measured pose.
-    if (prior.shape != path.shape or not np.allclose(prior, path, rtol=0,
-            atol=[TOLERANCE] * 6 + [1.] * 3 + [.01] * 3)):
-        raise ValueError("Home path changed. Run ./step123.sh --check-home again")
-    report(path, out / "home_recheck.csv")
-    move_once(robot, arm, table, prior[0, :6], start, HOME)
-    print("Manual home reached. Stopping here. No +Y turn or camera capture.")
-    print("For the physical +Y turn and STEP 5-7, run ./step123.sh --move-from-home")
+    move_once(robot, arm, table, start, start, HOME)
+    print("Manual home reached.")
 
 
 def turn_from_home(robot, arm, table, target, report_path=None):
@@ -219,7 +187,7 @@ def turn_from_home(robot, arm, table, target, report_path=None):
         return
     if not close_to(start, HOME):
         raise ValueError(f"Not at manual home {HOME}. Current {start.round(2)}. "
-                         "No automatic homing. Check without moving: ./step123.sh --check-home")
+                         "Move home first: ./step123.sh --return-home")
     path = check_path(arm, table, start, target, robot.fk)
     if report_path is not None:
         report(path, report_path)
@@ -227,17 +195,15 @@ def turn_from_home(robot, arm, table, target, report_path=None):
 
 
 def require_start(q, target, move_from_home):
-    """Reject a wrong starting pose before opening cameras or loading the models."""
-    if close_to(q, target):
+    """--observe never moves, so it needs the +Y pose. --move-from-home goes there itself."""
+    if move_from_home or close_to(q, target):
         return
     if close_to(q, HOME):
-        if move_from_home:
-            return
         raise ValueError("STEP 0 | At manual home. --observe cannot move the arm. "
                          "After checking the path, start the physical +Y turn and STEP 5-7 "
                          "with ./step123.sh --move-from-home")
     raise ValueError(f"STEP 0 | Neither manual home nor the +Y target. Current {q.round(2)} deg. "
-                     "No motion requested. Check the return path with ./step123.sh --check-home")
+                     "No motion requested. Use ./step123.sh --move-from-home")
 
 
 def log_position(out, stage, q, tcp):
@@ -286,7 +252,7 @@ def preflight_follow(*, stream=False):
         if not hasattr(services, service):
             raise ImportError(f"Missing dsr_msgs2.srv.{service} for live tracking")
     if stream:
-        from dsr_msgs2.msg import ServolStream   # noqa: F401
+        from dsr_msgs2.msg import ServolRtStream   # noqa: F401
     return observe_live
 
 
@@ -428,6 +394,9 @@ def validate_follow(args):
         raise ValueError("--center-held cannot be combined with --follow-held or --block")
     if block and not follow:
         raise ValueError("--block requires --follow-held")
+    smooth = getattr(args, "smooth", None)
+    if smooth is not None and (not center or not .5 <= smooth <= 10.):
+        raise ValueError("--smooth requires --center-held and a speed of 0.5..10 deg/s")
     if follow or center:
         flag = "--center-held" if center else "--follow-held"
         if (not args.move_from_home or args.observe or args.check or args.offline
@@ -493,10 +462,12 @@ def run(args):
             telemetry.start()
         node = rclpy.create_node("wrist_start_y")
         try:
-            robot = Controller(node, allow_move=args.return_home is not None)
             if home_only:
-                home_stage(robot, arm, table, out, args.return_home)
+                from lift_home import LiftController, go_home
+                move = args.return_home is not None
+                go_home(LiftController(node, allow_move=move), arm, table, out, move)
                 return 0
+            robot = Controller(node, allow_move=False)
             q = robot.stationary()
             current = robot.fk(q)
             at_home, at_goal = close_to(q, HOME), close_to(q, target)
@@ -504,16 +475,12 @@ def run(args):
             print("At home:", at_home, "at +Y target:", at_goal,
                   "inside workspace:", bool(table.contains(current[:3, 3])))
             if start_view:
-                if args.move_from_home and not (at_home or at_goal):
-                    print("STEP 0 | Outside HOME and +Y. No motion or tracking started. "
-                          "Checking the return path only.")
-                    preview_home(robot, arm, table, out, q, follow=follow, block=block, center=center)
-                    return 2
                 require_start(q, target, args.move_from_home)
                 if rgb:
                     if handeye is None:
                         handeye = RGB_HANDEYE
-                    action = "HOME -> +Y (physical turn)" if at_home else "Already at +Y (no turn)"
+                    action = ("Already at +Y (no turn)" if at_goal else "HOME -> +Y (physical turn)"
+                              if at_home else "current pose -> HOME -> +Y (physical move)")
                     print(f"STEP 0 | {action} | handeye {handeye}", flush=True)
                     if rehearsal:
                         print("PHYSICAL startup, then four short PHYSICAL contact moves without an apple. "
@@ -544,6 +511,8 @@ def run(args):
                     preflight_rgb(args.model_dir)
                     if live:
                         observe_live = preflight_follow(stream=rehearsal or getattr(args, "track_contact", False))
+                        if getattr(args, "smooth", None) is not None:
+                            from dsr_msgs2.msg import SpeedlStream  # noqa: F401
                 elif not os.access(observer, os.X_OK):
                     raise RuntimeError(f"Build the ROS observer first: {observer}")
             else:
@@ -559,10 +528,13 @@ def run(args):
             if not start_view:
                 print("Check only. No motion requested.")
                 if not at_home and not at_goal:
-                    print("Manual home required. Inspect the return path with ./step123.sh --check-home")
+                    print("Not at home or +Y. Return home with ./step123.sh --return-home")
                 return 0 if at_home or at_goal else 2
-            if args.move_from_home and at_home:
-                # Only the HOME branch gets a motion client. It rechecks stationarity and mode.
+            if args.move_from_home and not at_goal:
+                if not at_home:
+                    from lift_home import LiftController, go_home
+                    go_home(LiftController(node, allow_move=True), arm, table, out, True)
+                # Only this branch gets a motion client. It rechecks stationarity and mode.
                 robot = Controller(node, allow_move=True)
                 turn_from_home(robot, arm, table, target, out / "controller.csv")
             measured = capture_pose(node, calibration, table, rgb=rgb)
@@ -584,7 +556,9 @@ def run(args):
             from live_observe import rehearse_live
             return rehearse_live(measured, out, arm, limits)
         if center:
-            return observe_live(models, measured, out, arm, block=False, center_mode=True)
+            smooth = getattr(args, "smooth", None)
+            options = {} if smooth is None else dict(smooth_speed=smooth)
+            return observe_live(models, measured, out, arm, block=False, center_mode=True, **options)
         if tcp_only:
             options = {"auto_arm_once": True, **fast} if auto_arm_once else {}
             if getattr(args, "track_contact", False):
@@ -611,14 +585,15 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--offline", action="store_true", help="URDF preview, no ROS")
     modes.add_argument("--check", action="store_true", help="read controller and check path (default)")
-    modes.add_argument("--check-home", action="store_true",
-                       help="check current pose to manual home and save home.csv without moving")
-    modes.add_argument("--return-home", type=Path, metavar="HOME_CSV",
-                       help="REQUEST PHYSICAL MOTION to manual home only, using a reviewed --check-home CSV")
+    modes.add_argument("--check-home", "--check-lift-home", action="store_true",
+                       help="calculate the way to manual home without moving")
+    modes.add_argument("--return-home", "--lift-home", nargs="?", const=True, metavar="IGNORED",
+                       help="REQUEST PHYSICAL MOTION to manual home from the current pose. A tool "
+                            "pointing down is raised first. An old CSV argument is accepted and ignored")
     modes.add_argument("--observe", action="store_true", help="require the configured +Y pose, never move")
     modes.add_argument("--move-from-home", action="store_true",
-                       help="REQUEST PHYSICAL MOTION from home to +Y, then run RGB STEP 1-7 by default. "
-                            "At other poses outside +Y, only preview the return to home")
+                       help="REQUEST PHYSICAL MOTION from any pose to home, then +Y, then run RGB "
+                            "STEP 1-7 by default. No motion if already at +Y")
     parser.add_argument("--follow-held", action="store_true",
                         help="Enable PHYSICAL held-apple tracking with --move-from-home. "
                              "Follow automatically after six stable HELD frames")
@@ -626,15 +601,19 @@ def main():
                         help="With --move-from-home, PHYSICALLY rotate about a fixed TCP to center "
                              "the apple automatically after six valid HELD frames. "
                              "Incompatible with --follow-held and --block")
+    parser.add_argument("--smooth", type=float, nargs="?", const=2., metavar="DEG_S",
+                        help="With --center-held, PHYSICALLY rotate continuously at up to DEG_S "
+                             "(0.5..10, default 2) instead of separate 1.25 deg steps")
     parser.add_argument("--block-tcp", action="store_true",
                         help="PHYSICAL --move-from-home startup, then R enables one fixed-Y TCP block "
                              "after release. No held movement or swing")
     parser.add_argument("--auto-arm-once", action="store_true",
                         help="PHYSICAL --move-from-home --block-tcp only. After +Y, prepare one throw "
-                             "without R. SPACE cancels. No automatic rearming")
+                             "without R. SPACE cancels. Only --track-contact goes back and rearms by itself")
     parser.add_argument("--track-contact", action="store_true",
                         help="With --move-from-home --block-tcp --auto-arm-once, PHYSICALLY move the TCP to the "
-                             "estimated contact while the apple flies, correcting it with every image")
+                             "estimated contact while the apple flies, correcting it with every image. Then it "
+                             "goes back slowly BY ITSELF and prepares the next throw until SPACE or Q")
     parser.add_argument("--rehearse-contact", action="store_true",
                         help="With --move-from-home, PHYSICALLY make four short contact moves without an apple. "
                              "Measures command delay, speed and error. Keep people away")
@@ -677,7 +656,7 @@ def main():
             args.urdf = Path(get_package_share_directory("dsr_description2")) / "urdf/m0609.urdf"
         return run(args)
     except (ValueError, OSError, ImportError, RuntimeError, LookupError, yaml.YAMLError, csv.Error) as exc:
-        parser.error(str(exc))
+        parser.exit(2, f"ERROR | {exc}\n")
 
 
 if __name__ == "__main__":

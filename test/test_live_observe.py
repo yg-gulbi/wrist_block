@@ -42,6 +42,7 @@ class TestLiveObserve(unittest.TestCase):
         self.driver, self.control = Mock(), Mock(armed=False)
         self.control.update.side_effect = self.command
         self.control.disarm.side_effect = self.disarm
+        self.control.late.side_effect = lambda: self.disarm("stale")
         self.control.close.side_effect = self.disarm
         self.tracker, self.fit = Mock(), Mock()
         self.tracker.update.side_effect = lambda *args: dict(HELD)
@@ -108,7 +109,11 @@ class TestLiveObserve(unittest.TestCase):
         self.assertEqual(summary["frames"], len(rows))
         self.assertFalse(summary["center_mode"])
         self.assertNotIn("dispatch_count", summary)
-        self.assertNotIn("stale_by_stage", summary)
+        for key in ("stale_by_stage", "retry_by_stage", "stage_ms"):
+            self.assertNotIn(key, summary)
+        self.assertTrue(all(row["late_retry"] == "0" for row in rows))
+        self.assertTrue(all(float(row[key]) >= 0. for row in rows
+                            for key in ("camera_ms", "vision_ms", "control_ms")))
         self.assertTrue(all(row["decision_age_ms"] == row["decision_stage"] == "" for row in rows))
         self.assertTrue(all(row["center_mode"] == "0" and not row["error_u_px"] for row in rows))
         return rows, summary
@@ -119,6 +124,66 @@ class TestLiveObserve(unittest.TestCase):
         self.ros.create_node.assert_not_called()
         live.FollowDriver.assert_not_called()
         self.assertFalse(self.data.exists())
+
+    def test_smooth_needs_centering_and_uses_one_driver(self):
+        with self.assertRaisesRegex(ValueError, "centering"):
+            live.observe_live(self.model, self.geometry, self.out, self.arm, block=False, smooth_speed=2.)
+        import smooth_follow
+        publish = object()
+        with (patch.object(smooth_follow, "SmoothCenter", Mock(return_value=self.control)) as control,
+              patch.object(smooth_follow, "speedl_publisher", Mock(return_value=publish)) as publisher):
+            self.block = False
+            self.cv.waitKey.side_effect = [ord("q")]
+            live.observe_live(self.model, self.geometry, self.out, self.arm, block=False,
+                              center_mode=True, smooth_speed=2.)
+        publisher.assert_called_once_with(self.node)
+        self.assertEqual(control.call_args.kwargs["speed"], 2.)
+        self.assertIs(control.call_args.kwargs["publish"], publish)
+        live.FollowDriver.assert_called_once_with(self.service)
+        live.CenterFollow.assert_not_called()
+        self.control.close.assert_called_once()
+
+    def resume_run(self, keys, states, smooth_speed=2.):
+        """Return the enable flag of every frame. Any state but held ends following."""
+        import smooth_follow
+        self.block = False
+        self.ros.create_node.side_effect = [self.service, self.node, Mock()]
+        self.cv.waitKey.side_effect = keys
+        self.tracker.update.side_effect = [dict(HELD, state=s, at_hand=s == "held") for s in states]
+        self.inputs.take.side_effect = lambda: (self.frame()[0], np.zeros((8, 8, 3), np.uint8), None, None)
+        enabled = []
+
+        def center(stamp, result, fit, *, enable):
+            enabled.append(bool(enable))
+            if self.control.armed and result["state"] != "held":
+                return self.disarm("released")
+            self.control.armed |= enable
+            return self.status("centering" if self.control.armed else "disarmed")
+
+        self.control.update.side_effect = center
+        with (patch.object(smooth_follow, "SmoothCenter", Mock(return_value=self.control)),
+              patch.object(smooth_follow, "speedl_publisher", Mock())):
+            live.observe_live(self.model, self.geometry, self.out, self.arm, block=False,
+                              center_mode=True, smooth_speed=smooth_speed)
+        return enabled
+
+    def test_smooth_resumes_after_loss_without_a_key(self):
+        states = ["held", "held", "separated", "waiting_ball", "held", "held"]
+        self.assertEqual(self.resume_run([-1]*6+[ord("q")], states), [True, False, False, False, True, False])
+        self.assertEqual(self.driver.stop.call_count, 2)   # the loss and the exit
+
+    def test_stepwise_centering_still_needs_restart_after_loss(self):
+        states = ["held", "held", "separated", "held", "held"]
+        self.assertEqual(self.resume_run([-1]*5+[ord("q")], states, None), [True]+[False]*4)
+
+    def test_smooth_space_stays_stopped_until_restart(self):
+        states = ["held"]*6
+        self.assertEqual(self.resume_run([-1, 32, -1, -1, ord("r"), -1, ord("q")], states),
+                         [True, False, False, False, True, False])
+
+    def test_smooth_space_while_waiting_after_loss_cancels_resume(self):
+        states = ["held", "separated", "waiting_ball", "held", "held"]
+        self.assertEqual(self.resume_run([-1, -1, 32, -1, -1, ord("q")], states), [True]+[False]*4)
 
     def test_center_requires_independent_read_only_checker(self):
         checker_node = Mock()
@@ -347,7 +412,8 @@ class TestLiveObserve(unittest.TestCase):
 
         self.inputs.take.side_effect = take
         rows, _ = self.loop([-1, -1, -1, ord("q")])
-        self.control.disarm.assert_called_once_with("stale")
+        self.control.late.assert_called_once_with()
+        self.control.disarm.assert_not_called()
         self.driver.stop.assert_called_once_with()
         self.assertEqual(len(rows), 2)
         expired = live.draw.call_args.args[1]
@@ -355,6 +421,58 @@ class TestLiveObserve(unittest.TestCase):
         self.assertEqual(expired["live"]["status"], "stale")
         self.assertIsNone(expired["live"]["goal"])
         self.assertIsNone(expired["xyz"])
+
+    def center_setup(self):
+        self.block = False
+        self.ros.create_node.side_effect = [self.service, self.node, Mock()]
+        live.FollowDriver.side_effect = [self.driver, Mock()]
+
+    def test_center_stage_times_and_retry_are_appended(self):
+        self.assertEqual(live.FIELDS[-3:], ["rate_x_dps", "rate_y_dps", "rate_z_dps"])
+        self.assertEqual(live.FIELDS[-8:-3], ["decision_stage", "late_retry", "camera_ms", "vision_ms", "control_ms"])
+        self.center_setup()
+        image, clock = np.zeros((480, 640, 3), np.uint8), [0.]
+        self.inputs.take.side_effect = lambda: (self.frame()[0], image, None, (410., 411., 315., 244.))
+
+        def spend(ms, value):
+            clock[0] += ms*.001
+            return value
+
+        self.control.camera.side_effect = lambda stamp: spend(4., object())
+        self.tracker.update.side_effect = lambda *args: spend(30., dict(HELD))
+        state = dict(armed=True, center_mode=True, tcp=[.38, .23, .55], status="preparing")
+        states = iter([dict(state, decision_stage="plan"),
+                       dict(state, decision_stage="input", decision_age_ms=102.049, late_retry=True)])
+        self.control.update.side_effect = lambda *args, **kw: spend(7., next(states))
+        self.cv.waitKey.side_effect = [-1, -1, ord("q")]
+        with patch.object(live, "perf_counter", lambda: clock[0]):
+            live.observe_live(self.model, self.geometry, self.out, self.arm, block=False, center_mode=True)
+        with (self.data / "decisions.csv").open() as f:
+            rows = list(csv.DictReader(f))
+        self.assertEqual([[r[k] for k in ("late_retry", "camera_ms", "vision_ms", "control_ms")] for r in rows],
+                         [["0", "4.0", "30.0", "7.0"], ["1", "4.0", "30.0", "7.0"]])
+        summary = json.loads((self.data / "summary.json").read_text())
+        self.assertEqual(summary["retry_by_stage"], {"input": 1})
+        self.assertEqual(summary["stale_by_stage"], {})
+        self.assertEqual(summary["stage_ms"]["vision"], {"p50": 30., "p95": 30.})
+
+    def test_center_retry_is_rechecked_while_camera_is_silent(self):
+        self.center_setup()
+        image = np.zeros((480, 640, 3), np.uint8)
+
+        def take():
+            if self.index == 1:
+                self.wall += .11
+                return None
+            return self.frame()[0], image, None, (410., 411., 315., 244.)
+
+        self.inputs.take.side_effect = take
+        held = dict(armed=True, status="preparing", tcp=[.38, .23, .55], late_retry=True)
+        self.control.late.side_effect = [dict(held), dict(held), dict(held, armed=False, status="stale")]
+        self.cv.waitKey.side_effect = [-1]*6 + [ord("q")]
+        live.observe_live(self.model, self.geometry, self.out, self.arm, block=False, center_mode=True)
+        self.assertEqual(self.control.late.call_count, 3)
+        self.assertEqual(live.draw.call_args.args[1]["live"]["status"], "stale")
 
     def test_failure_while_armed_stops_before_cleanup_and_preserves_summary(self):
         self.control.camera.side_effect = [object(), object(), RuntimeError("fk timeout")]

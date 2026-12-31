@@ -153,8 +153,8 @@ class TestLiveTCPStart(unittest.TestCase):
         start.q = start.target.copy()
         verify_startup = start.live.side_effect
         start.live.side_effect = lambda *args, block, **kwargs: verify_startup(*args, block=block)
-        messages = {"dsr_msgs2.msg": SimpleNamespace(ServolStream=object())}
-        for option, limits in (((), (50., 250., 80.)),
+        messages = {"dsr_msgs2.msg": SimpleNamespace(ServolRtStream=object())}
+        for option, limits in (((), (50., 250., 30.)),
                                (("--track-limits", "200", "2000", "--track-delay-ms", "120"), (200., 2000., 120.))):
             with self.subTest(option=option), patch.dict(sys.modules, messages):
                 start.events.clear()
@@ -176,10 +176,10 @@ class TestLiveTCPStart(unittest.TestCase):
         start.q = start.target.copy()
         rehearse = Mock(return_value=0)
         sys.modules["live_observe"].rehearse_live = rehearse
-        with patch.dict(sys.modules, {"dsr_msgs2.msg": SimpleNamespace(ServolStream=object())}):
+        with patch.dict(sys.modules, {"dsr_msgs2.msg": SimpleNamespace(ServolRtStream=object())}):
             self.assertEqual(start.invoke_cli("--move-from-home", "--rehearse-contact", "--track-limits", "100", "1000",
                                               handeye=start.root / "handeye.npy"), 0)
-        self.assertEqual(rehearse.call_args.args[3], (100., 1000., 80.))
+        self.assertEqual(rehearse.call_args.args[3], (100., 1000., 30.))
         start.live.assert_not_called()
         start.observe.assert_not_called()
 
@@ -187,7 +187,7 @@ class TestLiveTCPStart(unittest.TestCase):
         base = ("--move-from-home", "--block-tcp", "--auto-arm-once")
         for args in (("--track-contact",), ("--move-from-home", "--block-tcp", "--track-contact"),
                      ("--observe", "--track-contact"), (*base, "--track-contact", "--no-async-pose"),
-                     (*base, "--track-limits", "50", "250"), (*base, "--track-contact", "--track-limits", "451", "250"),
+                     (*base, "--track-limits", "50", "250"), (*base, "--track-contact", "--track-limits", "801", "250"),
                      (*base, "--track-contact", "--track-limits", "50", "0"), (*base, "--track-delay-ms", "80"),
                      (*base, "--track-contact", "--track-delay-ms", "201"), (*base, "--rehearse-contact"),
                      (*base, "--track-contact", "--rehearse-contact"), ("--rehearse-contact",),

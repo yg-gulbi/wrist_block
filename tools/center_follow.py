@@ -21,6 +21,7 @@ from rgb_track import center
 MAX_ANGLE_DEG = 15.
 STEP_DEG = 1.25
 PLAN_TTL_S = .25
+RETRY_S = .3  # Since the last frame processed in time. Only before the first command.
 POSE_TOL_DEG = .10
 # Scheduling margins, not substitutes for checking the actual dispatch age.
 # Reserve 25 ms for the four ready() reads and another 5 ms for current FK.
@@ -81,7 +82,9 @@ class CenterFollow(LiveFollow):
         self.pose = self.rest_pose
         self.error = self.band = self.dispatch_age = None
         self.frame_stamp = self.decision_age = self.decision_stage = None
-        self.deferred = False
+        self.deferred = self.retried = False
+        self.commanded = self.confirmed = False
+        self.good_stamp = None
 
     def close(self):
         try:
@@ -132,7 +135,7 @@ class CenterFollow(LiveFollow):
                      band_px=self.band, angle_deg=float(rotation_error(self.pose, self.base)),
                      goal_zyz=self.turn.target[3:].tolist() if self.goal is not None else None,
                      dispatch_age_ms=self.dispatch_age, decision_age_ms=self.decision_age,
-                     decision_stage=self.decision_stage)
+                     decision_stage=self.decision_stage, late_retry=self.retried)
         return state
 
     def _discard(self):
@@ -140,11 +143,28 @@ class CenterFollow(LiveFollow):
             self.pending.cancel()
             self.pending = None
 
+    def late(self):
+        """Hold a confirmed apple through a late frame until the first command.
+
+        Nothing is dispatched here. A finished plan may be kept, since the next
+        timely frame repeats every check and PLAN_TTL_S still applies. Once a
+        command was sent, or without the same apple at hand, disarm as usual.
+        """
+        if (self.goal is None and not self.commanded and self.anchor is not None
+                and self.confirmed and self.good_stamp is not None
+                and self._age(self.frame_stamp) >= 0
+                and self._age(self.good_stamp) <= RETRY_S):
+            self.retried = True
+            self.decision_age = self._age(self.frame_stamp)*1000
+            return self._state("preparing")
+        return self.disarm("stale")
+
     def disarm(self, reason="stopped"):
         if self.frame_stamp is not None:
             self.decision_age = self._age(self.frame_stamp)*1000
         self._discard()
         self.error = self.dispatch_age = None
+        self.commanded = self.confirmed = self.retried = False
         state = super().disarm(reason)
         self.turn = None
         self.pose = self.rest_pose
@@ -152,8 +172,9 @@ class CenterFollow(LiveFollow):
 
     def update(self, stamp, result, fit, *, enable=False):
         self.dispatch_age = self.error = None
+        ordered = self.last_stamp is None or stamp > self.last_stamp
         self.frame_stamp, self.decision_stage, self.decision_age = stamp, "input", None
-        self.deferred = False
+        self.deferred = self.retried = self.confirmed = False
         size = np.asarray(result.get("image_size"), float)
         if size.shape != (2,) or not np.isfinite(size).all() or min(size) <= 0:
             return self.disarm("lost")
@@ -171,7 +192,16 @@ class CenterFollow(LiveFollow):
             self.mid = (size*.5-k[2:])/self.focal
             ray = np.array([*self.mid, 1.])
             self.ray = ray/np.linalg.norm(ray)
-        return super().update(stamp, result, fit, enable=enable)
+            point = np.asarray(result.get("xyz"), float)
+            self.confirmed = bool(
+                ordered and self.armed and result["track_id"] == self.tid
+                and result.get("source") in ("YOLO", "NanoTrack")
+                and result.get("pose_checked") and result.get("in_view")
+                and point.shape == (3,) and np.isfinite(point).all())
+        state = super().update(stamp, result, fit, enable=enable)
+        if not self.retried:
+            self.good_stamp = stamp
+        return state
 
     def _projection(self, pose, point):
         camera = pose @ self.mount
@@ -264,7 +294,8 @@ class CenterFollow(LiveFollow):
         if self.pending is not None:
             if monotonic()-self.submitted > PLAN_TTL_S:
                 self.decision_stage = "plan_expired"
-                return self.disarm("stale")
+                self._discard()
+                return self.late()
             if self.deferred:
                 return self._state("preparing")
         self.decision_stage = "aim"
@@ -287,7 +318,7 @@ class CenterFollow(LiveFollow):
                     < np.linalg.norm(projected)):
                 age_ms = 1000*self._age(stamp)
                 if not 0 <= age_ms <= MAX_AGE_MS:
-                    return self.disarm("stale")
+                    return self.late()
                 if age_ms > MAX_AGE_MS-READY_BUDGET_MS:
                     self.decision_stage = "wait_frame"
                     return self._state("preparing")
@@ -310,9 +341,10 @@ class CenterFollow(LiveFollow):
         age = self._age(stamp)
         if monotonic()-self.submitted > PLAN_TTL_S:
             self.decision_stage = "plan_expired"
-            return self.disarm("stale")
+            return self.late()
         if not 0 <= age <= MAX_AGE_MS*.001:
-            return self.disarm("stale")
+            return self.late()
+        self.commanded = True
         self.started = monotonic()
         self.decision_stage = "dispatch"
         self.dispatch_age = self.decision_age = age*1000

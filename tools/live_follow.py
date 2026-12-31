@@ -30,8 +30,10 @@ MAX_JOINT_STEP = np.deg2rad(3.)
 class MotionGuard:
     """Serialize calls on a private service executor. Stop on loss of vision heartbeat."""
 
-    def __init__(self, driver):
+    def __init__(self, driver, *, recover=False):
         self.driver = driver
+        self.recover = recover   # A confirmed watchdog stop ends the move, not the session.
+        self.tripped = False
         self.lock = Condition()
         self.deadline = None
         self.fault = None
@@ -49,6 +51,17 @@ class MotionGuard:
         with self.lock:
             while not self.closed:
                 wait = None if self.deadline is None else self.deadline-monotonic()
+                if wait is not None and wait <= 0 and self.recover:
+                    self.deadline = None
+                    try:
+                        self.driver.stop()
+                        self.tripped = True
+                        print("LIVE ARM | images paused during a move. Stopped.", flush=True)
+                        continue
+                    except Exception as exc:
+                        self.fault = f"Follow watchdog expired. STOP UNCONFIRMED. {exc}"
+                    print(self.fault, flush=True)
+                    return
                 if wait is not None and wait <= 0:
                     self.fault = "Follow watchdog expired. No automatic restart."
                     self.deadline = None
@@ -59,6 +72,10 @@ class MotionGuard:
                     print(self.fault, flush=True)
                     return
                 self.lock.wait(wait)
+
+    def expired(self):
+        """Call with the lock. True if the watchdog stopped this move or is about to."""
+        return self.tripped or self.deadline is not None and monotonic() >= self.deadline
 
     def call(self, func, *args):
         with self.lock:
@@ -89,6 +106,7 @@ class MotionGuard:
     def finish(self, *, stop):
         with self.lock:
             self.check()
+            self.tripped = False
             if self.deadline is not None:
                 self.deadline = None
                 self.lock.notify_all()
@@ -110,6 +128,10 @@ class MotionGuard:
 
 class LiveFollow(ContactPlane):
     """State machine for one operator-selected apple at a time."""
+
+    joint_range_deg = 20.
+    max_depth_gaps = 2
+    recover = False
 
     def __init__(self, geometry, arm, driver, inputs, clock_ns, *, block=False, drain=lambda: None,
                  tcp_only=False, throw_transition=False):
@@ -156,7 +178,7 @@ class LiveFollow(ContactPlane):
         self.started = self.initial_need = None
         self.status = "disarmed"
         self.need = self.left = None
-        self.guard = MotionGuard(driver)
+        self.guard = MotionGuard(driver, recover=self.recover)
 
     def close(self):
         self.guard.close()
@@ -167,7 +189,7 @@ class LiveFollow(ContactPlane):
 
     def _check_joints(self, q):
         if (not np.all((self.arm.lower <= q) & (q <= self.arm.upper)) or
-                np.max(np.abs(q-self.q0)) > np.deg2rad(20.) or
+                np.max(np.abs(q-self.q0)) > np.deg2rad(self.joint_range_deg) or
                 not self.table.contains(self.arm.fk(q)[:3, 3])):
             raise RuntimeError("Joint or model workspace violation")
 
@@ -215,6 +237,10 @@ class LiveFollow(ContactPlane):
         if reason not in ("too_late", "aligned", "outside_tcp"):
             self.need = self.left = None
         return self._state(reason)
+
+    def late(self):
+        """An observation or check exceeded its time limit."""
+        return self.disarm("stale")
 
     def _measured_pose(self):
         self.drain()
@@ -401,7 +427,7 @@ class LiveFollow(ContactPlane):
                 and self.goal is None and result["state"] == "held"
                 and result.get("at_hand") is True and result.get("pose_checked") is True
                 and result.get("apple") is not None and result.get("xyz") is None
-                and result.get("in_view") is not False and self.depth_gaps < 2
+                and result.get("in_view") is not False and self.depth_gaps < self.max_depth_gaps
                 and self.samples[-2][1]-self.samples[-1][1] > .010
                 and (stamp-self.last_hand)*1e-9 < MAX_DEPTH_GAP_S)
 
@@ -429,7 +455,7 @@ class LiveFollow(ContactPlane):
             return self.disarm("lost")
         if point.shape != (3,) or not np.isfinite(point).all():
             self.depth_gaps += 1
-            return self.disarm("lost") if self.depth_gaps > 2 else self._state("depth_gap")
+            return self.disarm("lost") if self.depth_gaps > self.max_depth_gaps else self._state("depth_gap")
         if self.samples and not plausible_step(point-self.samples[-1], dt):
             return self.disarm("lost")
         self.last_hand = stamp
@@ -443,6 +469,10 @@ class LiveFollow(ContactPlane):
         self.samples.append(point)
         return self._state("throwing")
 
+    def _depth_noise(self, point):
+        """Extra step in metres that a held apple may appear to make between two images."""
+        return 0.
+
     def _held(self, stamp, point):
         self.pending_start = None
         if self.release is not None:
@@ -454,7 +484,7 @@ class LiveFollow(ContactPlane):
                 return self.disarm("lost")
         if self.samples:
             dt = (stamp-self.last_hand)*1e-9
-            fast = np.linalg.norm(point-self.samples[-1]) > .025 + 1.5*dt
+            fast = np.linalg.norm(point-self.samples[-1]) > .025 + 1.5*dt + self._depth_noise(point)
             if fast or self.throw_start is not None:
                 if (not self.throw_transition or self.anchor is None
                         or dt > (MAX_DEPTH_GAP_S if self.depth_gaps else MAX_FRAME_GAP_S)
@@ -544,7 +574,7 @@ class LiveFollow(ContactPlane):
         if gap or not 0 <= age <= MAX_AGE_MS*.001:
             if self.throw_transition:
                 return self._delayed_held(stamp, result, interval, age)
-            return self.disarm("stale")
+            return self.late()
         tid = result.get("track_id")
         if not self.armed and not enable:
             self._feedback()
@@ -587,7 +617,7 @@ class LiveFollow(ContactPlane):
             if self.throw_transition:
                 return self._delayed_held(stamp, result, interval, age,
                                           first=enable and not self.armed)
-            return self.disarm("stale")
+            return self.late()
         if pending:
             return self._await_hand(stamp, point)
         if result["state"] == "held" and result.get("at_hand") is True and result.get("pose_checked"):

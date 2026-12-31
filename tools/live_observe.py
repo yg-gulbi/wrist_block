@@ -13,9 +13,11 @@ import numpy as np
 
 from center_follow import CenterFollow
 from contact_fit import ContactPredictor
-from contact_track import ContactTrack, rehearse
+import contact_track as contact_mode
+from contact_track import ContactTrack, joint_limits, rehearse, throwing_view
 from follow_driver import FollowDriver
 from live_follow import BLOCK, LiveFollow
+from rt_stream import RtFollow
 from rgb_async import AsyncAppleTracker
 from rgb_flight import FlightPredictor, MAX_AGE_MS, ReplayPredictor
 from rgb_input import Inputs
@@ -31,7 +33,9 @@ WINDOW = "Wrist RGB | LIVE ARM | SPACE stop | Q exit"
 FIELDS = MEASUREMENT_FIELDS + ("live_status live_armed auto_wait block_enabled tcp_x_m tcp_y_m tcp_z_m "
                                "goal_x_m goal_y_m goal_z_m need_ms left_ms center_mode error_u_px "
                                "error_v_px band_px goal_a_deg goal_b_deg goal_c_deg angle_deg "
-                               "dispatch_age_ms decision_age_ms decision_stage").split()
+                               "dispatch_age_ms decision_age_ms decision_stage "
+                               "late_retry camera_ms vision_ms control_ms "
+                               "rate_x_dps rate_y_dps rate_z_dps").split()
 IDLE_FIT = dict(status="idle", samples=0, stable=0, ballistic=False, inside_tcp=None,
                 target=None, remaining_ms=None, contact_s=None, rms_m=None,
                 uncertainty_m=None, velocity=None, az_mps2=None)
@@ -60,11 +64,11 @@ def rehearse_live(measured, out, arm, limits):
     with interruptible(), ExitStack() as stack:
         service = rclpy.create_node("wrist_follow_service", enable_rosout=False, start_parameter_services=False)
         stack.callback(service.destroy_node)
-        driver = FollowDriver(service, stream=True)
+        driver = RtFollow(service, data/"rt_commands.csv")
         stack.callback(driver.close)
         node = rclpy.create_node("wrist_live_rgb", enable_rosout=False, start_parameter_services=False)
         stack.callback(node.destroy_node)
-        inputs = stack.enter_context(LatestInputs(node, measured["joint_reference"]))
+        inputs = stack.enter_context(LatestInputs(node, measured["joint_reference"], **joint_limits(limits[0])))
         deadline = monotonic()+2.
         while inputs.joint_ns == 0:
             if monotonic() > deadline:
@@ -77,7 +81,7 @@ def rehearse_live(measured, out, arm, limits):
     return 0
 
 
-def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_only=False,
+def observe_live(models, measured, out, arm, *, block, center_mode=False, smooth_speed=None, tcp_only=False,
                  auto_arm_once=False, async_pose=False, track_contact=None):
     if track_contact is not None and not async_pose:
         raise ValueError("Contact tracking requires the automatic throw with asynchronous pose")
@@ -89,13 +93,16 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
         raise ValueError("TCP-only mode requires blocking without centering")
     if center_mode and block:
         raise ValueError("Held centering cannot be combined with blocking")
+    if smooth_speed is not None and not center_mode:
+        raise ValueError("Smooth motion requires held centering")
     import rclpy
 
     data = out / "data"
     data.mkdir(parents=True)
     statuses, states = Counter(), Counter()
-    dispatch_count, stale_by_stage = 0, Counter()
+    dispatch_count, stale_by_stage, retry_by_stage = 0, Counter(), Counter()
     ages = []
+    timings = dict(camera=[], vision=[], control=[])
     inputs = control = search = overlay = tracker = None
     latency = dict(pair=[], queue=[], decision=[])
     recovered = initial_recoveries = 0
@@ -113,20 +120,28 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
             service = rclpy.create_node("wrist_follow_service", enable_rosout=False,
                                         start_parameter_services=False)
             stack.callback(service.destroy_node)
-            driver = FollowDriver(service, stream=True) if track_contact is not None else FollowDriver(service)
+            driver = RtFollow(service, data/"rt_commands.csv") if track_contact is not None else FollowDriver(service)
             stack.callback(driver.close)
             node = rclpy.create_node("wrist_live_rgb", enable_rosout=False, start_parameter_services=False)
             stack.callback(node.destroy_node)
             if node.get_clock().ros_time_is_active:
                 raise RuntimeError("Physical follow requires a system clock")
+            limits = {}
+            if smooth_speed is not None:
+                from smooth_follow import (JOINT_SPEED_STOP, JOINT_STOP, MAX_ANGLE_DEG, SmoothCenter,
+                                           speedl_publisher)
+                limits = dict(max_excursion=JOINT_STOP, max_rate=JOINT_SPEED_STOP)
+            if track_contact is not None:
+                limits = joint_limits(track_contact[0])
+                measured = throwing_view(measured)
             if auto_arm_once:
-                inputs = stack.enter_context(LatestInputs(node, measured["joint_reference"]))
+                inputs = stack.enter_context(LatestInputs(node, measured["joint_reference"], **limits))
                 if not async_pose:
                     pose_pool = stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="tcp-pose"))
                 overlay = LatestOverlay(draw)
                 stack.callback(overlay.close)
             else:
-                inputs = Inputs(node, measured["joint_reference"], moving=True)
+                inputs = Inputs(node, measured["joint_reference"], moving=True, **limits)
             search = BallSearch(filtered=auto_arm_once) if tcp_only else None
             if async_pose:
                 tracker = AsyncAppleTracker(models, measured, search=search)
@@ -176,7 +191,13 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
             if track_contact is not None:
                 tcp_columns.extend(("estimate_x_m", "estimate_z_m", "estimate_left_ms"))
             log.writerow(FIELDS + tcp_columns)
-            if center_mode:
+            if smooth_speed is not None:
+                control = SmoothCenter(measured, arm, driver, inputs, now, speed=smooth_speed,
+                                       publish=speedl_publisher(node), drain=drain)
+                instructions = (f"SMOOTH CENTER HELD | continuous rotation up to {smooth_speed:g} deg/s, "
+                                f"{MAX_ANGLE_DEG:g} deg maximum from +Y. No flight move. After losing the apple the arm "
+                                "RESUMES BY ITSELF on six stable HELD frames. SPACE keeps it stopped until R.")
+            elif center_mode:
                 checker_node = rclpy.create_node("wrist_center_checker", enable_rosout=False,
                                                 start_parameter_services=False)
                 stack.callback(checker_node.destroy_node)
@@ -203,20 +224,29 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
             # Registered last: stop before closing file, window, clients or ROS.
             stack.callback(control.close)
             if tcp_only:
-                predictor = (ContactPredictor if track_contact is not None else
-                             ReplayPredictor if async_pose else FlightPredictor)(
-                    dict(measured, face=control.face, normal=control.normal))
+                plane = dict(measured, face=control.face, normal=control.normal)
+                predictor = (ContactPredictor(plane, depth_bend=contact_mode.DEPTH_BEND) if track_contact is not None else
+                             (ReplayPredictor if async_pose else FlightPredictor)(plane))
             activation = ("DISARMED. R prepares one throw after six stable HELD frames. " if tcp_only
                           else "Automatic follow after six stable HELD frames. ")
             if auto_arm_once:
                 activation = ("AUTO ONCE. Six stable HELD frames prepare one throw without R. "
                               "RECHECKING waits for six fresh frames of the same held object. "
                               "Speed and acceleration adapt to the contact deadline within limits. ")
+                if track_contact is not None:
+                    activation = ("AUTO. Six stable HELD frames prepare a throw, again after every loss and every block. "
+                                  f"After a block the arm goes back by itself at {contact_mode.BACK_MM_S:.0f} mm/s. ")
             print("LIVE ARM | +Y rechecked. " + activation +
                   "SPACE stops, R restarts after stop, Q exits. " + instructions, flush=True)
             first = last = previous = None
             displayed, last_reset = 0., float("-inf")
             auto_wait = not tcp_only or auto_arm_once
+            ready_at = monotonic()+contact_mode.START_WAIT_S if track_contact is not None else 0.
+            if track_contact is not None:
+                right, up, left, down = (1000*control.reach[::contact_mode.DIRECTIONS//4]).round().astype(int)
+                print(f"LIVE ARM | reach from the waiting TCP: +X {right}, +Z {up}, -X {left}, -Z {down} mm", flush=True)
+            if ready_at:
+                print(f"LIVE ARM | {contact_mode.START_WAIT_S:.0f} s to walk to your place. Then hold the apple still.", flush=True)
             while rclpy.ok():
                 control.guard.check()
                 if overlay is None:
@@ -235,6 +265,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                     last_reset = pressed
                 if key == 32 or reset or (clicks and clicks[0] is None):
                     restart = reset and not control.armed and not clicks and not wait_for_pair
+                    ready_at = 0.
                     control.disarm()
                     if overlay is not None:
                         overlay.invalidate()
@@ -264,13 +295,17 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                     continue
                 if frame is None:
                     if last is not None and monotonic()-displayed >= .100:
-                        live = control.disarm("stale")
+                        live = control.late()
                         live["auto_wait"] = auto_wait
                         if tcp_only:
                             if not auto_wait and last_stop is None:
                                 last_stop = "stale"
                             live.update(tcp_only=True, auto_arm_once=auto_arm_once, last_stop=last_stop)
-                        last = None
+                        # A held retry has its own time limit. Keep checking it
+                        # while the camera stays silent.
+                        displayed = monotonic()
+                        if not live["armed"]:
+                            last = None
                         expired = dict(result, state="track_lost", live=live, apple=None,
                                        prediction=dict(status="stale"), xyz=None, in_view=None)
                         if overlay is not None:
@@ -290,10 +325,12 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                 pose_task = (pose_pool.submit(models.pose, bgr)
                              if pose_pool is not None and not tracker.detached else None)
                 tracker.base_color = control.camera(stamp)
+                camera_done = perf_counter()
                 if pose_task is None:
                     result = tracker.update((stamp-first)*1e-9, bgr, depth, k)
                 else:
                     result = tracker.update((stamp-first)*1e-9, bgr, depth, k, pose=pose_task.result())
+                vision_done = perf_counter()
                 if center_mode:
                     result.update(k=k, image_size=(bgr.shape[1], bgr.shape[0]))
                     fit = IDLE_FIT.copy()
@@ -308,19 +345,30 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                     fit = predictor.finish(fit, stamp_s, age)
                     if search is not None:
                         search.update(predictor, fit, (stamp-first)*1e-9)
-                enable = (auto_wait and not control.armed and result["state"] == "held"
+                away = track_contact is not None and control.away
+                enable = (auto_wait and monotonic() >= ready_at and not away
+                          and not control.armed and result["state"] == "held"
                           and result.get("at_hand") is True and result.get("pose_checked") is True
                           and result["track_id"] is not None and result["source"] in ("NanoTrack", "YOLO")
                           and result.get("in_view") is True and result.get("xyz") is not None)
+                control_start = perf_counter()
                 if auto_arm_once and enable:
                     # A stale image cannot begin the single acquisition.
                     enable = (0 <= (now()-stamp)*1e-6 <= MAX_AGE_MS and
                               (control.last_stamp is None or 0 < stamp-control.last_stamp <= 100_000_000))
                 was_armed = tcp_only and control.armed
-                live = control.update(stamp, result, fit, enable=enable)
+                if auto_wait and away and control.may_go_back():
+                    print("LIVE ARM | going back to the waiting position. SPACE stops.", flush=True)
+                    live = control.go_back(stamp)
+                else:
+                    live = control.update(stamp, result, fit, enable=enable)
+                control_done = perf_counter()
+                spent = [(camera_done-start)*1000, (vision_done-camera_done)*1000,
+                         (control_done-control_start)*1000]
                 # Before acquiring an anchor, a missed detection can be retried.
-                # Once tracking begins, a stop or loss must stay latched.
-                if live["armed"] and live["status"] != "acquiring":
+                # Once tracking begins, a stop or loss must stay latched. Smooth
+                # centering resumes after a loss, but never after SPACE.
+                if live["armed"] and live["status"] != "acquiring" and smooth_speed is None:
                     auto_wait = False
                 if tcp_only:
                     # Consume the local operator's request once, even if the
@@ -339,7 +387,14 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                             recovered += 1
                     if (was_armed or enable) and not live["armed"]:
                         last_stop = live["status"]
-                    live.update(tcp_only=True, auto_arm_once=auto_arm_once, last_stop=last_stop)
+                    if (track_contact is not None and not live["armed"]
+                            and last_stop not in ("stopped", "rgbd_gap")):
+                        # Go back if the arm moved and prepare the next throw without R.
+                        # SPACE and a camera gap still wait for the operator.
+                        auto_wait = True
+                    live.update(tcp_only=True, auto_arm_once=auto_arm_once, last_stop=last_stop,
+                                auto_rearm=track_contact is not None,
+                                away=track_contact is not None and not live["armed"] and control.away)
                 if auto_arm_once:
                     # Distinguish a decision from a visual estimate, including
                     # estimates calculated after the single attempt has ended.
@@ -369,6 +424,7 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                             print(f"TCP estimate | offset X {delta[0]:+.1f} Z {delta[2]:+.1f} mm | "
                                   f"{left:.1f} ms left | {live['status']}", flush=True)
                 live["auto_wait"] = auto_wait
+                live["start_in_s"] = max(0., ready_at-monotonic())
                 ms = (perf_counter()-start)*1000
                 result.update(live=live, prediction=fit)
                 if fit["ballistic"]:
@@ -400,12 +456,18 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
                               *(live.get("goal") or [None]*3), live.get("need_ms"), live.get("left_ms"),
                               int(center_mode), *(error if error is not None else [None]*2),
                               live.get("band_px"), *(zyz if zyz is not None else [None]*3),
-                              live.get("angle_deg"), dispatch_age, decision_age, stage, *extra))
+                              live.get("angle_deg"), dispatch_age, decision_age, stage,
+                              int(bool(live.get("late_retry"))), *(round(t, 3) for t in spent),
+                              *(live.get("rate_dps") or [None]*3), *extra))
+                for values, t in zip(timings.values(), spent):
+                    values.append(t)
                 if center_mode:
                     if dispatch_age is not None:
                         dispatch_count += 1
                     if live["status"] == "stale":
                         stale_by_stage[stage or "unknown"] += 1
+                    if live.get("late_retry"):
+                        retry_by_stage[stage or "unknown"] += 1
                 statuses[live["status"]] += 1
                 states[result["state"]] += 1
                 ages.append(age)
@@ -453,9 +515,12 @@ def observe_live(models, measured, out, arm, *, block, center_mode=False, tcp_on
         if async_pose:
             if track_contact is not None:
                 summary.update(track_contact=dict(speed_mm_s=track_contact[0], accel_mm_s2=track_contact[1],
-                                                  delay_ms=track_contact[2]))
+                                                  delay_ms=track_contact[2],
+                                                  depth_bend=contact_mode.DEPTH_BEND))
             summary.update(async_pose=True, pose_ms=percentiles(tracker.pose_ms if tracker is not None else []))
         if center_mode:
-            summary.update(dispatch_count=dispatch_count, stale_by_stage=stale_by_stage)
+            summary.update(dispatch_count=dispatch_count, stale_by_stage=stale_by_stage,
+                           retry_by_stage=retry_by_stage,
+                           stage_ms={name: percentiles(t) for name, t in timings.items()})
         (data / "summary.json").write_text(json.dumps(summary, indent=2)+"\n", encoding="utf-8")
     return 0

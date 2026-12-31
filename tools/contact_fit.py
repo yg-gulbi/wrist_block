@@ -138,8 +138,9 @@ def flight_window(views, drag):
 class ContactPredictor(FlightPredictor):
     """Same result format as FlightPredictor. Never use it to authorize a motion."""
 
-    def __init__(self, geometry):
+    def __init__(self, geometry, *, depth_bend=0.):
         super().__init__(geometry)
+        self.depth_bend = depth_bend   # 1/m. A flying apple is measured depth_bend*z*z too far away.
         self.camera = np.asarray(geometry["T_base_color"], float)   # Set per exposure while the wrist moves.
 
     def _clear(self):
@@ -161,6 +162,8 @@ class ContactPredictor(FlightPredictor):
             z = float((np.asarray(result["xyz"], float)-self.camera[:3, 3]) @ self.camera[:3, 2])
             if not isfinite(z) or z <= 0:
                 z = None
+            else:
+                z -= self.depth_bend*z*z
         return View(stamp_s, np.array([(u-cx)/fx, (v-cy)/fy]), np.array([fx, fy]), z, self.camera)
 
     def _reject(self, status, **details):

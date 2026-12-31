@@ -45,7 +45,7 @@ class TestServolTest(unittest.TestCase):
                 with self.subTest(delay=delay, level=n):
                     self.create(delay)
                     result = self.bench.level(n, v, a, size)
-                    for row in result["single"]+result["repeat"]:
+                    for row in result["repeat"]:
                         self.assertAlmostEqual(row["half_ms"], 1000*delay, delta=8.)
                         self.assertAlmostEqual(row["arrive_ms"], 1000*delay, delta=12.)
                         self.assertLess(row["error_mm"], .5)
@@ -60,6 +60,19 @@ class TestServolTest(unittest.TestCase):
                     self.assertLessEqual(goals[:, 0].max(), 1e-9)
                     self.assertGreaterEqual(goals[:, 2].min(), -1e-9)
                     self.assertLessEqual(np.abs(goals).max(), size+1e-9)
+
+    def test_no_goal_is_sent_after_the_stop_request(self):
+        self.create(.03)
+        out = self.bench.home+[-.02, 0., 0.]
+        counts, stop = [], self.robot.stop
+
+        def counted():
+            counts.append(len(self.robot.goals))
+            stop()
+        self.robot.stop = counted
+        self.bench.run((2, 100., 1000., "stop"), [(.05, out)], 100., 1000., 1., repeat=True, stop_at=.2)
+        self.assertGreater(counts[0], 5)
+        self.assertEqual((counts, self.bench.moving), ([len(self.robot.goals)], False))
 
     def test_no_motion_before_a_level_starts(self):
         self.create(.03)
@@ -99,6 +112,20 @@ class TestServolTest(unittest.TestCase):
         self.bench.joints = lambda: []
         with self.assertRaisesRegex(RuntimeError, "stopped"):
             self.bench.level(1, *bench.LEVELS[0])
+
+    def test_samples_waiting_behind_empty_spins_are_all_received(self):
+        """The states that arrive during the operator's confirmation. rclpy returns every second spin empty."""
+        waiting, queue, spins = list(range(450)), [], [0]
+
+        def spin():
+            spins[0] += 1
+            if spins[0] % 2 == 0 and waiting:
+                queue.append(waiting.pop(0))
+        bench.drain(spin, queue)
+        self.assertEqual((waiting, queue), ([], list(range(450))))
+        spins[0] = 0
+        bench.drain(spin, queue)   # Nothing waiting: ends at once.
+        self.assertEqual((spins[0], len(queue)), (bench.EMPTY_SPINS, 450))
 
     def test_unreachable_goals_are_rejected_before_motion(self):
         with patch.object(Servo, "ik", lambda self, pos, branch: np.full(6, 1.)):

@@ -70,7 +70,7 @@ class StartupSequence(unittest.TestCase):
         signals = SimpleNamespace(SignalHandlerOptions=SimpleNamespace(NO=object()))
         services = SimpleNamespace(**{key: object() for key in ENDPOINTS})
 
-        def live(models, measured, out, arm, *, block, center_mode=False):
+        def live(models, measured, out, arm, *, block, center_mode=False, smooth_speed=None):
             self.assertIs(models, self.models)
             self.assertIs(arm, self.arm)
             np.testing.assert_allclose(measured["joint_reference"].ravel(), np.deg2rad(self.target))
@@ -156,30 +156,50 @@ class StartupSequence(unittest.TestCase):
                 self.load.assert_not_called()
                 self.observe.assert_not_called()
 
-    def test_move_outside_home_and_goal_only_previews_return(self):
-        self.q = np.array([-21.386, 37.004, 26.924, .307, 116.135, -21.147])
-        self.assertEqual(self.invoke("move"), 2)
-        self.controller.assert_called_once_with(self.ros.create_node.return_value, allow_move=False)
-        self.robot.move.assert_not_called()
-        self.camera.assert_not_called()
-        self.preflight.assert_not_called()
-        self.load.assert_not_called()
-        self.observe.assert_not_called()
-        review, = (self.root / "runs").glob("*/home.csv")
-        path = np.loadtxt(review, delimiter=",", skiprows=1)
-        self.assertEqual(path.shape, (65, 12))
-        np.testing.assert_allclose(path[0, :6], self.q)
-        np.testing.assert_allclose(path[-1, :6], start.HOME)
-        self.output.assert_any_call(f"./step123.sh --return-home {review}")
+    def homing(self):
+        """Stand in for lift_home. Its own tests cover the path."""
+        def go_home(robot, arm, table, out, move):
+            self.events.append(("home", move))
+            if move:
+                self.q = start.HOME.copy()
+        module = SimpleNamespace(go_home=Mock(side_effect=go_home), LiftController=Mock())
+        self.enterContext(patch.dict(sys.modules, {"lift_home": module}))
+        return module
 
-    def test_invalid_return_does_not_offer_a_motion_command(self):
+    def test_move_from_any_pose_goes_home_then_turns_then_observes(self):
+        self.homing()
+        self.q = np.array([-21.386, 37.004, 26.924, .307, 116.135, -21.147])
+        self.assertEqual(self.invoke("move"), 0)
+        moves = [e for e in self.events if e in (("home", True), "turn", "observe")]
+        self.assertEqual(moves, [("home", True), "turn", "observe"])
+        self.assert_recognition_sequence()
+
+    def test_failed_preflight_never_starts_homing(self):
+        self.homing()
         self.q = self.target + .2
-        self.robot.fk.side_effect = lambda _: start.prepare.tcp_pose([600., 0., 250., 0., 180., 0.])
-        with self.assertRaisesRegex(ValueError, "outside table"):
+        self.camera.side_effect = RuntimeError("Missing camera")
+        with self.assertRaisesRegex(RuntimeError, "Missing camera"):
             self.invoke("move")
+        self.assertNotIn(("home", True), self.events)
         self.robot.move.assert_not_called()
-        self.assertFalse(list((self.root / "runs").glob("*/home.csv")))
-        self.assertNotIn("--return-home", str(self.output.call_args_list))
+
+    def test_return_home_needs_no_file_and_accepts_an_old_one(self):
+        module = self.homing()
+        for options, move in ((("--check-home",), False), (("--return-home",), True),
+                              (("--return-home", "old/home.csv"), True), (("--lift-home",), True)):
+            with self.subTest(options=options):
+                self.q = self.target + .2
+                self.assertEqual(self.invoke_cli(*options), 0)
+                self.assertEqual(self.events[-1], ("home", move))
+                self.assertIs(module.LiftController.call_args.kwargs["allow_move"], move)
+        self.camera.assert_not_called()
+
+    def test_errors_are_one_line(self):
+        with patch.object(sys, "stderr", new_callable=StringIO) as errors, self.assertRaises(SystemExit) as stop:
+            self.invoke_cli("--observe", handeye=self.root / "handeye.npy")
+        self.assertEqual(stop.exception.code, 2)
+        self.assertTrue(errors.getvalue().startswith("ERROR | "))
+        self.assertEqual(errors.getvalue().count("\n"), 1)
 
     def test_depth_observer_at_home_cannot_bypass_pose_check(self):
         with self.assertRaises(ValueError):
@@ -269,6 +289,22 @@ class StartupSequence(unittest.TestCase):
         self.robot.move.assert_not_called()
         self.assertEqual(self.live.call_args.kwargs, dict(block=False, center_mode=True))
 
+    def test_smooth_is_opt_in_bounded_and_preserved_on_recovery(self):
+        for options in (("--smooth",), ("--follow-held", "--smooth"), ("--center-held", "--smooth", "0"),
+                        ("--center-held", "--smooth", "10.1"), ("--center-held", "--smooth", "nan")):
+            with (self.subTest(options=options), patch.object(sys, "stderr", new_callable=StringIO) as errors,
+                  self.assertRaises(SystemExit)):
+                self.invoke_cli("--move-from-home", *options)
+            self.assertIn("--smooth", errors.getvalue())
+        self.ros.init.assert_not_called()
+        self.mock_follow()
+        messages = SimpleNamespace(SpeedlStream=object())
+        with patch.dict(sys.modules, {"dsr_msgs2.msg": messages}):
+            self.q = self.target.copy()
+            self.assertEqual(self.invoke_cli("--move-from-home", "--center-held", "--smooth",
+                                             handeye=self.root / "handeye.npy"), 42)
+        self.assertEqual(self.live.call_args.kwargs, dict(block=False, center_mode=True, smooth_speed=2.))
+
     def test_center_missing_stop_fails_preflight_before_turn(self):
         services = self.mock_follow()
         del services.MoveStop
@@ -278,18 +314,6 @@ class StartupSequence(unittest.TestCase):
         self.robot.move.assert_not_called()
         self.live.assert_not_called()
         self.ros.try_shutdown.assert_called_once()
-
-    def test_center_recovery_preserves_only_center_flag(self):
-        self.mock_follow()
-        self.q = self.target + .2
-        self.assertEqual(self.invoke_cli("--move-from-home", "--center-held"), 2)
-        output = str(self.output.call_args_list)
-        self.assertIn("./step123.sh --move-from-home --center-held", output)
-        self.assertNotIn("--follow-held", output)
-        self.assertNotIn("--block", output)
-        self.live.assert_not_called()
-        self.camera.assert_not_called()
-        self.robot.move.assert_not_called()
 
     def test_follow_dispatches_only_after_rechecked_turn_and_startup_teardown(self):
         self.mock_follow()
@@ -332,16 +356,6 @@ class StartupSequence(unittest.TestCase):
             self.invoke_cli("--move-from-home", "--follow-held", handeye=self.root / "handeye.npy")
         self.assertIn("+Y pose not confirmed", errors.getvalue())
         self.live.assert_not_called()
-        self.robot.move.assert_not_called()
-        self.ros.try_shutdown.assert_called_once()
-
-    def test_follow_at_unexpected_pose_only_previews_return(self):
-        self.mock_follow()
-        self.q = self.target + .2
-        self.assertEqual(self.invoke_cli("--move-from-home", "--follow-held", "--block"), 2)
-        self.assertIn("./step123.sh --move-from-home --follow-held --block", str(self.output.call_args_list))
-        self.live.assert_not_called()
-        self.camera.assert_not_called()
         self.robot.move.assert_not_called()
         self.ros.try_shutdown.assert_called_once()
 

@@ -66,6 +66,21 @@ class TestContactFit(unittest.TestCase):
         self.assertAlmostEqual(fit["contact_s"], 100.55, places=6)
         self.assertAlmostEqual(fit["remaining_ms"], 1000*(.55-13/30)-60, places=2)
 
+    def test_depth_bend_corrects_a_range_that_grows_too_fast(self):
+        """Depth z+.025*z*z puts the early contact too high. The option takes that back."""
+        errors = []
+        for bend in (0., .025):
+            predictor, fits = ContactPredictor(self.scene, depth_bend=bend), []
+            for i in range(9):
+                dt = i/30-.55
+                r = self.result(CONTACT+VELOCITY*dt+.5*GRAVITY*dt**2, noise=False)
+                ray = r["xyz"]-self.camera[:3, 3]
+                r["xyz"] = self.camera[:3, 3]+ray*(1+.025*(ray @ self.camera[:3, 2]))
+                fits.append(predictor.update(100+i/30, r, 60.))
+            errors.append(np.linalg.norm(np.subtract([f for f in fits if f.get("estimate")][-1]["estimate"], [.302, .23, .55])))
+        self.assertGreater(errors[0], .02)
+        self.assertLess(errors[1], .25*errors[0])
+
     def test_missing_depth_keeps_the_track(self):
         fits = self.throw(change=lambda i: dict(depth=i % 3 != 1))
         self.assertTrue(self.confirmed(fits))

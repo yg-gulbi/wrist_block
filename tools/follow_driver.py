@@ -30,9 +30,12 @@ ENDPOINTS = {
     "Ikin": "motion/ikin",
     "MoveLine": "motion/move_line",
 }
+NO_TIME = -10000.  # servol: follow the limits, no arrival time (value from the CDRFLEx.servol example).
 
 
 class FollowDriver:
+    stop_call_s = CALL_TIMEOUT_S   # Reply time of MoveStop itself. Test tools allow more.
+
     def __init__(self, node, *, read_only=False, stream=False):
         import dsr_msgs2.srv as srv
         from rclpy.executors import SingleThreadedExecutor
@@ -68,12 +71,12 @@ class FollowDriver:
             self.executor.shutdown(timeout_sec=CALL_TIMEOUT_S)
             self.executor = None
 
-    def _call(self, key, **fields):
+    def _call(self, key, *, reply_s=None, **fields):
         service, client = self.clients[key]
         if self.executor is None or not client.service_is_ready():
             raise RuntimeError(f"Unavailable follow service {ENDPOINTS[key]}")
         request = service.Request(**fields)
-        deadline = monotonic() + CALL_TIMEOUT_S
+        deadline = monotonic() + (CALL_TIMEOUT_S if reply_s is None else reply_s)
         future = client.call_async(request)
         self.executor.spin_until_future_complete(future, timeout_sec=max(0., deadline-monotonic()))
         if not future.done() or future.cancelled() or monotonic() > deadline:
@@ -158,13 +161,40 @@ class FollowDriver:
                    acc=[accel, 20.], time=0., radius=0., ref=0, mode=0,
                    blend_type=0, sync_type=1)
 
+    def streaming(self):
+        """True while an accepted velocity stream may be running."""
+        return self._call("GetRobotState").robot_state in (1, 2)
+
+    def settled(self):
+        """After a velocity stream ended, confirm standby and still joints (rad).
+
+        MoveStop is the last resort only: during speedl motion it can hang.
+        """
+        deadline = monotonic()+STOP_TIMEOUT_S
+        previous, error = None, "still moving"
+        sleep(.12)  # controller speedl timeout
+        while monotonic() < deadline:
+            try:
+                if self._standby():
+                    q = self._joints()
+                    if previous is not None and np.max(np.abs(q-previous)) <= np.deg2rad(.01):
+                        return q
+                    previous = q
+                else:
+                    previous = None
+            except RuntimeError as exc:
+                previous, error = None, exc
+            sleep(.04)
+        self.stop()
+        raise RuntimeError(f"Velocity stream needed MoveStop. {error}")
+
     def stream(self, posx, speed_mm_s, accel_mm_s2):
         """Replace the servol goal. No reply, and check_motion does not follow it: verify with measured joints."""
         if self.streamer is None:
             raise RuntimeError("Goal streaming not enabled")
         pose = numeric(posx, (6,), "target TCP")
         self.streamer.publish(self.message(pos=pose.tolist(), vel=[float(speed_mm_s), 5.],
-                                           acc=[float(accel_mm_s2), 20.], time=0.))
+                                           acc=[float(accel_mm_s2), 20.], time=NO_TIME))
 
     def stop(self):
         """Issue one quick stop. Confirm idle, standby and two stable joint samples."""
@@ -172,7 +202,7 @@ class FollowDriver:
             raise RuntimeError("Read-only follow service")
         deadline = monotonic()+STOP_TIMEOUT_S
         try:
-            self._call("MoveStop", stop_mode=1)
+            self._call("MoveStop", reply_s=self.stop_call_s, stop_mode=1)
             previous = None
             while monotonic() < deadline:
                 if self._standby():

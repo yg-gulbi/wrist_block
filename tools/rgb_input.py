@@ -31,13 +31,15 @@ class PairTimeout(RuntimeError):
 class Inputs:
     """Use spin_once and take on one thread. No publishers or robot clients."""
 
-    def __init__(self, node, joint_reference, *, moving=False):
+    def __init__(self, node, joint_reference, *, moving=False,
+                 max_excursion=MAX_EXCURSION_RAD, max_rate=MAX_RATE_RAD_S):
         self.reference = np.asarray(joint_reference, dtype=float).reshape(-1).copy()
         if self.reference.shape != (6,) or not np.isfinite(self.reference).all():
             raise ValueError("Expected six finite reference angles in radians")
         self.clock = node.get_clock()
         self.k = self.size = None
         self.joint_ns = 0
+        self.max_excursion, self.max_rate = max_excursion, max_rate
         self._history = deque(maxlen=JOINT_HISTORY) if moving is True else None
         self.latest = [0, 0]
         self.pending = {}
@@ -84,13 +86,13 @@ class Inputs:
                                       or abs(msg.velocity[j]) > .01):
                 raise RuntimeError("arm_moved")
         if history is not None:
-            if np.max(np.abs(q-self.reference)) > MAX_EXCURSION_RAD + 1e-9:
+            if np.max(np.abs(q-self.reference)) > self.max_excursion + 1e-9:
                 raise RuntimeError("joint_excursion")
-            if np.max(np.abs(v)) > MAX_RATE_RAD_S:
+            if np.max(np.abs(v)) > self.max_rate:
                 raise RuntimeError("joint_speed")
             # Reject position jumps even if the velocity field reads zero.
             dt = (stamp-self.joint_ns)*1e-9
-            if history and np.max(np.abs(q-history[-1][1])) > MAX_RATE_RAD_S*dt + 1e-6:
+            if history and np.max(np.abs(q-history[-1][1])) > self.max_rate*dt + 1e-6:
                 raise RuntimeError("joint_speed")
             history.append((stamp, q, v))
         self.joint_ns = stamp

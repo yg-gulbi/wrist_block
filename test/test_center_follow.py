@@ -209,7 +209,7 @@ class TestCenter(unittest.TestCase):
         self.assertIsNone(self.c.pending)
         self.assertEqual(self.robot.moves, [])
 
-    def test_late_final_check_disarms_before_move(self):
+    def test_late_final_check_retries_without_moving(self):
         self.acquire()
         self.c.pending.result(timeout=2.)
 
@@ -217,17 +217,28 @@ class TestCenter(unittest.TestCase):
             self.now += 80_000_000
             return True
 
-        self.robot.ready = slow_ready
-        state = self.frame()
-        self.assertEqual(state["status"], "stale")
-        self.assertEqual(state["decision_stage"], "ready")
-        self.assertAlmostEqual(state["decision_age_ms"], 110.)
-        self.assertFalse(self.frame()["armed"])
-        self.assertEqual(self.robot.moves, [])
+        with patch.object(self.robot, "ready", side_effect=slow_ready):
+            state = self.frame()
+        self.assert_retry(state, "ready", 110.)
+        self.assertEqual(self.fresh_exposure(30.)["decision_stage"], "plan")
+        self.c.pending.result(timeout=2.)
+        self.assertEqual(self.fresh_exposure(30.)["status"], "centering")
+        self.assertEqual(len(self.robot.moves), 1)
 
-    def fresh_exposure(self, age, **overrides):
+    def assert_retry(self, state, stage, age):
+        self.assertEqual(state["status"], "preparing")
+        self.assertEqual(state["decision_stage"], stage)
+        self.assertAlmostEqual(state["decision_age_ms"], age)
+        self.assertTrue(state["late_retry"])
+        self.assertTrue(state["armed"])
+        self.assertIsNone(state["dispatch_age_ms"])
+        self.assertIsNone(state["goal_zyz"])
+        self.assertEqual(self.robot.moves, [])
+        self.assertEqual(self.robot.stops, 0)
+
+    def fresh_exposure(self, age, skipped=0, **overrides):
         # Drive exposures at 30 Hz even when processing time varies sharply.
-        self.now = self.c.last_stamp+round(age*1_000_000)
+        self.now = self.c.last_stamp+round(age*1_000_000)+skipped*33_333_333
         return self.frame(age=age, **overrides)
 
     def test_recorded_latency_sequence_waits_for_a_fresh_frame(self):
@@ -264,7 +275,7 @@ class TestCenter(unittest.TestCase):
 
     def test_wait_does_not_mask_loss_staleness_or_stop(self):
         for lost in (dict(at_hand=False), dict(pose_checked=False), dict(track_id=4),
-                     dict(xyz=None), dict(in_view=False), dict(age=101), dict(stop=True)):
+                     dict(xyz=None), dict(in_view=False), dict(stop=True)):
             with self.subTest(lost=lost):
                 self.acquire()
                 self.c.pending.result(timeout=2.)
@@ -287,9 +298,9 @@ class TestCenter(unittest.TestCase):
         self.robot.q[4] = 0.
         self.c.submitted -= .26
         state = self.fresh_exposure(65.)
-        self.assertEqual(state["status"], "stale")
-        self.assertEqual(state["decision_stage"], "plan_expired")
-        self.assertFalse(state["armed"])
+        self.assert_retry(state, "plan_expired", 65.)
+        self.assertIsNone(self.c.pending)
+        self.assertEqual(self.fresh_exposure(65.)["decision_stage"], "plan")
         self.assertEqual(self.robot.moves, [])
 
     def test_feedback_can_consume_the_remaining_ready_budget(self):
@@ -308,7 +319,7 @@ class TestCenter(unittest.TestCase):
         self.assertEqual(self.robot.moves, [])
         self.assertEqual(self.fresh_exposure(65.)["status"], "centering")
 
-    def test_true_feedback_timeout_disarms_even_before_first_turn(self):
+    def test_feedback_timeout_retries_before_first_turn(self):
         self.acquire()
         self.c.pending.result(timeout=2.)
         feedback = self.c._measured_pose
@@ -319,11 +330,77 @@ class TestCenter(unittest.TestCase):
 
         with patch.object(self.c, "_measured_pose", side_effect=expired_feedback):
             state = self.fresh_exposure(65.)
-        self.assertEqual(state["status"], "stale")
-        self.assertEqual(state["decision_stage"], "feedback")
-        self.assertAlmostEqual(state["decision_age_ms"], 105.)
+        self.assert_retry(state, "feedback", 105.)
+        self.assertEqual(self.fresh_exposure(60.)["status"], "centering")
+        self.assertEqual(len(self.robot.moves), 1)
+
+    def test_recorded_102_ms_frame_retries_then_turns_once(self):
+        # Frames 90-93 of step123-ht0y4w7v. Frame 91 previously latched off.
+        for i in range(5):
+            self.frame(enable=i == 0)
+        self.assertEqual(self.fresh_exposure(71.885)["decision_stage"], "plan")
+        self.c.pending.result(timeout=2.)
+        self.assert_retry(self.fresh_exposure(102.049), "input", 102.049)
+        state = self.fresh_exposure(82.841, skipped=1)
+        self.assertEqual(state["decision_stage"], "wait_frame")
+        self.assertFalse(state["late_retry"])
+        self.assertEqual(self.robot.moves, [])
+        state = self.fresh_exposure(69.68)
+        self.assertEqual(state["status"], "centering")
+        self.assertAlmostEqual(state["dispatch_age_ms"], 69.68)
+        self.assertEqual(len(self.robot.moves), 1)
+        self.assertLessEqual(rotation_error(tcp_pose(self.robot.moves[0]), tcp_pose(BASE)),
+                             STEP_DEG+1e-8)
+
+    def test_late_frame_never_hides_loss_or_operator_stop(self):
+        for lost in (dict(at_hand=False), dict(state="separated"), dict(pose_checked=False),
+                     dict(track_id=4), dict(xyz=None), dict(xyz=[np.nan]*3), dict(in_view=False),
+                     dict(source="template"), dict(apple=None)):
+            with self.subTest(lost=lost):
+                self.acquire()
+                self.c.pending.result(timeout=2.)
+                self.assertFalse(self.fresh_exposure(102., **lost)["armed"])
+                self.assertFalse(self.fresh_exposure(60.)["armed"])
+        self.acquire()
+        self.assertTrue(self.fresh_exposure(102.)["armed"])
+        self.assertFalse(self.c.disarm()["armed"])
         self.assertFalse(self.fresh_exposure(60.)["armed"])
         self.assertEqual(self.robot.moves, [])
+
+    def test_repeated_or_reversed_stamp_is_not_retried(self):
+        for offset in (0, -1_000_000):
+            with self.subTest(offset=offset):
+                self.acquire()
+                self.now = self.c.last_stamp+offset+60_000_000-33_333_333
+                self.assertEqual(self.frame(age=60.)["status"], "stale")
+                self.assertFalse(self.c.armed)
+        self.assertEqual(self.robot.moves, [])
+
+    def test_retry_window_is_bounded(self):
+        self.acquire()
+        states = [self.fresh_exposure(110.) for _ in range(8)]
+        # 5*33.3+110 = 277 ms is held, 6*33.3+110 = 310 ms is not.
+        self.assertEqual([s["armed"] for s in states], [True]*5 + [False]*3)
+        self.assertEqual(states[5]["status"], "stale")
+        self.assertFalse(self.fresh_exposure(60.)["armed"])
+        self.assertEqual(self.robot.moves, [])
+
+    def test_missing_frames_hold_then_disarm(self):
+        self.acquire()
+        self.now += 100_000_000
+        self.assertTrue(self.c.late()["armed"])
+        self.now += 250_000_000
+        self.assertEqual(self.c.late()["status"], "stale")
+        self.assertFalse(self.c.armed)
+
+    def test_no_retry_between_steps_after_first_command(self):
+        self.start()
+        self.finish()
+        self.assertFalse(self.robot.moving)
+        self.assertTrue(self.c.armed)
+        self.assertEqual(self.fresh_exposure(102.)["status"], "stale")
+        self.assertFalse(self.fresh_exposure(60.)["armed"])
+        self.assertEqual(len(self.robot.moves), 1)
 
     def test_no_old_command_after_recenter_while_waiting(self):
         self.point = self.at_pixel(15., 0.)

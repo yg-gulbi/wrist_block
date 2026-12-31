@@ -210,69 +210,42 @@ class Startup(unittest.TestCase):
         robot.fk.side_effect = lambda q: arm.fk(np.deg2rad(q))
         q = np.array([-21.42, 38.50, 57.13, .07, 85.33, -110.16])
         robot.stationary.return_value = q
-        folder = TemporaryDirectory()
-        self.addCleanup(folder.cleanup)
-        out = Path(folder.name)
-        start.home_stage(robot, arm, self.table, out)
-        robot.move.assert_not_called()
-        return arm, robot, q, out, out / "home.csv"
+        return arm, robot, q, Path(self.enterContext(TemporaryDirectory()))
 
     @patch("builtins.print")
     @patch("start_y.time.sleep")
-    def test_home_only_checks_again_and_stops(self, _sleep, _print):
-        arm, robot, q, out, review = self.return_fixture()
-        samples = np.loadtxt(review, delimiter=",", skiprows=1)
+    def test_home_check_never_moves_and_home_moves_once(self, _sleep, _print):
+        arm, robot, q, out = self.return_fixture()
+        start.home_stage(robot, arm, self.table, out, False)
+        robot.move.assert_not_called()
+        samples = np.loadtxt(out / "home.csv", delimiter=",", skiprows=1)
         self.assertEqual(samples.shape, (112, 12))
         np.testing.assert_allclose(samples[0, :6], q)
         np.testing.assert_allclose(samples[-1, :6], start.HOME)
+        (out / "home.csv").unlink()
         robot.stationary.side_effect = [q, q, start.HOME, start.HOME]
-        start.home_stage(robot, arm, self.table, out, review)
-        start.home_stage(robot, arm, self.table, out, review)
+        start.home_stage(robot, arm, self.table, out, True)
+        start.home_stage(robot, arm, self.table, out, True)
         robot.move.assert_called_once_with(start.HOME)
 
     @patch("builtins.print")
-    def test_rejects_changed_start_or_reference(self, _print):
-        arm, robot, q, out, review = self.return_fixture()
-        robot.stationary.return_value = q + 1
-        with self.assertRaisesRegex(ValueError, "Start differs"):
-            start.home_stage(robot, arm, self.table, out, review)
-        robot.stationary.return_value = q
-        ref = np.loadtxt(review, delimiter=",", skiprows=1)
-        header = review.read_text().splitlines()[0]
-        for change in ("wrong goal", "empty", "changed row", "nonfinite"):
-            with self.subTest(change=change):
-                bad = ref.copy()
-                if change == "wrong goal":
-                    bad[-1, :6] = self.target
-                elif change == "empty":
-                    bad = bad[:0]
-                elif change == "changed row":
-                    bad[20, 6] += 20.
-                else:
-                    bad[10, 1] = np.nan
-                np.savetxt(review, bad, header=header, delimiter=",", comments="")
-                with self.assertRaises(ValueError):
-                    start.home_stage(robot, arm, self.table, out, review)
-        robot.move.assert_not_called()
-
-    @patch("builtins.print")
     @patch("start_y.time.sleep")
-    def test_home_only_change_before_request_or_failure_never_retries(self, _sleep, _print):
+    def test_home_change_before_request_or_failure_never_retries(self, _sleep, _print):
         for reason in ("changed", "timeout", "did not reach"):
             with self.subTest(reason=reason):
-                arm, robot, q, out, review = self.return_fixture()
+                arm, robot, q, out = self.return_fixture()
                 robot.stationary.side_effect = [q, q + 1 if reason == "changed" else q, q]
                 if reason == "timeout":
                     robot.move.side_effect = RuntimeError(reason)
                 with self.assertRaisesRegex(RuntimeError, reason):
-                    start.home_stage(robot, arm, self.table, out, review)
+                    start.home_stage(robot, arm, self.table, out, True)
                 self.assertEqual(robot.move.call_count, int(reason != "changed"))
 
     @patch("builtins.print")
-    def test_home_rechecks_controller_and_model(self, _print):
-        arm, robot, q, out, review = self.return_fixture()
+    def test_home_path_outside_workspace_never_moves(self, _print):
+        arm, robot, q, out = self.return_fixture()
         with self.assertRaisesRegex(ValueError, "outside table"):
-            start.home_stage(robot, arm, replace(self.table, z_min_m=.1), out, review)
+            start.home_stage(robot, arm, replace(self.table, z_min_m=.1), out, True)
 
         def changed_tcp(joints):
             tcp = arm.fk(np.deg2rad(joints))
@@ -282,7 +255,7 @@ class Startup(unittest.TestCase):
 
         robot.fk.side_effect = changed_tcp
         with self.assertRaisesRegex(ValueError, "outside table"):
-            start.home_stage(robot, arm, self.table, out, review)
+            start.home_stage(robot, arm, self.table, out, True)
         robot.move.assert_not_called()
 
 

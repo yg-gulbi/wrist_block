@@ -13,10 +13,10 @@ class StreamPause(RuntimeError):
 class LatestInputs:
     """Only the worker touches Inputs. The consumer sees complete snapshots."""
 
-    def __init__(self, node, reference):
+    def __init__(self, node, reference, **limits):
         self._node = node
         self._clock = node.get_clock()
-        self._inputs = Inputs(node, reference, moving=True)
+        self._inputs = Inputs(node, reference, moving=True, **limits)
         self._lock = Lock()
         self._stop = Event()
         self._thread = Thread(target=self._run, name="tcp-rgbd", daemon=True)

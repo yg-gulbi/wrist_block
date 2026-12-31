@@ -9,7 +9,7 @@ from threading import Event
 import numpy as np
 
 import test_live_observe as fixtures
-from test_contact_track import Servo
+from test_contact_track import RtArm
 from test_live_follow import Robot, POS
 import live_observe as live
 from follow_demo import geometry
@@ -391,23 +391,68 @@ class TestLiveTCPFlow(unittest.TestCase):
         self.assertIsNotNone(self.summary["rgbd_gaps"][0]["resumed_ns"])
         self.assertFalse(self.robot.moves)
 
-    def test_contact_tracking_streams_goals_and_stops(self):
+    def test_contact_tracking_waits_before_the_single_attempt(self):
+        with self.assertRaises(AssertionError):
+            self.test_contact_tracking_streams_goals_and_stops(wait=1000.)
+        summary = json.loads((self.h.data / "summary.json").read_text())
+        self.assertEqual((summary["arming_attempts"], summary["dispatch_count"]), (0, 0))
+
+    def test_contact_tracking_prepares_again_after_a_loss(self):
+        """Another track ID during HOLDING ends the first attempt. The throw is still followed, without R."""
+        self.test_contact_tracking_streams_goals_and_stops(lose=8, hold=24)
+        summary = json.loads((self.h.data / "summary.json").read_text())
+        self.assertGreaterEqual(summary["arming_attempts"], 2)
+
+    def test_contact_tracking_stays_stopped_after_space(self):
+        with self.assertRaises(AssertionError):
+            self.test_contact_tracking_streams_goals_and_stops(space=9, hold=24)
+        summary = json.loads((self.h.data / "summary.json").read_text())
+        self.assertEqual((summary["arming_attempts"], summary["dispatch_count"], summary["last_stop"]), (1, 0, "stopped"))
+
+    def after_block(self, space=None):
+        self.enterContext(patch.object(live.contact_mode, "BACK_WAIT_S", 0.))
+        with self.assertRaises(AssertionError):      # The base test expects no motion after the block.
+            self.test_contact_tracking_streams_goals_and_stops(space=space, more=230)
+        with (self.h.data / "decisions.csv").open() as stream:
+            rows = list(csv.DictReader(stream))
+        return rows, [row["live_status"] for row in rows], json.loads((self.h.data / "summary.json").read_text())
+
+    def test_after_a_block_the_arm_goes_back_and_waits_for_the_next_throw(self):
+        rows, statuses, summary = self.after_block()
+        self.assertEqual(summary["outcome"], "closed")
+        self.assertLess(statuses.index("finished"), statuses.index("returning"))
+        self.assertLess(statuses.index("returning"), statuses.index("returned"))
+        self.assertEqual((rows[-1]["auto_wait"], rows[-1]["live_status"]), ("1", "disarmed"))
+        self.assertEqual({row["live_armed"] for row in rows[statuses.index("returning"):]}, {"0"})
+        self.assertAlmostEqual(float(rows[-1]["tcp_x_m"]), float(rows[0]["tcp_x_m"]), delta=.002)
+
+    def test_space_ends_the_way_back_and_the_repetition(self):
+        rows, statuses, summary = self.after_block(space=90)
+        self.assertIn("returning", statuses)
+        self.assertNotIn("returned", statuses)
+        self.assertEqual(set(statuses[95:]), {"disarmed"})
+        self.assertEqual((rows[-1]["auto_wait"], summary["last_stop"]), ("0", "stopped"))
+        self.assertGreater(abs(float(rows[-1]["tcp_x_m"])-float(rows[0]["tcp_x_m"])), .005)
+
+    def test_contact_tracking_streams_goals_and_stops(self, wait=0., lose=None, space=None, hold=12, more=0):
         """Real loop, estimator and controller. The camera moves with a servo that has delay and limits."""
-        h, robot = self.h, Servo()
+        h, robot = self.h, RtArm()
         robot.close = Mock()
         robot.now = fixtures.START-1
         robot.history = [(robot.now, robot.q.copy())]
         h.inputs.at.side_effect = robot.at
         h.inputs.latest_joints.side_effect = robot.latest_joints
         h.driver = robot
-        live.FollowDriver.return_value = robot
+        driver = self.enterContext(patch.object(live, "RtFollow", return_value=robot))
+        self.enterContext(patch.object(live.contact_mode, "START_WAIT_S", wait))
+        self.enterContext(patch.object(live.contact_mode, "DEPTH_BEND", 0.))   # The simulated depth is exact.
         self.enterContext(patch.object(live, "AsyncAppleTracker", return_value=h.tracker))
         h.tracker.pose_ms = [30.]
         period, f, size = 16_666_667, 606., (848, 480)
-        release, flight = 12*period*1e-9, .60
+        release, flight = hold*period*1e-9, .60
         hand, end = np.array([.38, 2.0, .45]), np.array([.44, .27, .58])
         v = (end-hand)/flight+np.array([0., 0., 4.905*flight])
-        keys = [-1]*54
+        keys = [32 if i == space else -1 for i in range(hold+42+more)]
 
         def frame():
             stamp = fixtures.START+h.index*period
@@ -428,14 +473,16 @@ class TestLiveTCPFlow(unittest.TestCase):
             if q[2] < .2 or not np.all((uv > r) & (uv < np.array(size)-r)):
                 return dict(fixtures.HELD, state="track_lost", track_id=None, apple=None, xyz=None, source=None,
                             at_hand=None, in_view=None)
-            return dict(fixtures.HELD, apple=(*(uv-r), *(uv+r), .9), xyz=point.tolist(), **state)
+            if lose is not None and h.index-1 == lose:
+                state["track_id"] = 99
+            return dict(fixtures.HELD, apple=(*(uv-r), *(uv+r), .9), xyz=point.tolist()) | state
 
         h.inputs.take.side_effect = frame
         h.tracker.update.side_effect = detect
         h.cv.waitKey.side_effect = [*keys, ord("q")]
         self.assertEqual(live.observe_live(h.model, h.geometry, h.out, robot, block=True, tcp_only=True,
-                                           auto_arm_once=True, async_pose=True, track_contact=(450., 5000., 40.)), 0)
-        self.assertTrue(live.FollowDriver.call_args.kwargs["stream"])
+                                           auto_arm_once=True, async_pose=True, track_contact=(450., 5000., 30.)), 0)
+        self.assertEqual(driver.call_args.args[1], h.data / "rt_commands.csv")
         with (h.data / "decisions.csv").open() as stream:
             rows = list(csv.DictReader(stream))
         self.assertTrue(all(None not in row and None not in row.values() for row in rows))
@@ -445,7 +492,7 @@ class TestLiveTCPFlow(unittest.TestCase):
         self.assertEqual(statuses[statuses.index("finished")+1:], ["disarmed"]*(len(rows)-statuses.index("finished")-1))
         self.assertGreater(len(robot.goals), 10)
         self.assertEqual((summary["dispatch_count"], robot.stops, robot.moves), (1, 1, []))
-        self.assertEqual(summary["track_contact"], dict(speed_mm_s=450., accel_mm_s2=5000., delay_ms=40.))
+        self.assertEqual(summary["track_contact"], dict(speed_mm_s=450., accel_mm_s2=5000., delay_ms=30., depth_bend=0.))
         self.assertTrue(any(row["estimate_x_m"] for row in rows))
         np.testing.assert_allclose(1000*robot.q[:3], [60., 0., 30.], atol=10.)
 

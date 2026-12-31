@@ -65,6 +65,17 @@ class TestFollowDriver(unittest.TestCase):
     def request(self, name):
         return vars(self.clients[name].call_async.call_args.args[0])
 
+    def test_settled_stream_confirms_rest_without_move_stop(self):
+        np.testing.assert_allclose(self.robot.settled(), np.deg2rad(Q))
+        self.clients["MoveStop"].call_async.assert_not_called()
+        self.responses["GetRobotState"].robot_state = 2
+        self.assertTrue(self.robot.streaming())
+        with self.assertRaises(RuntimeError):
+            self.robot.settled()
+        self.clients["MoveStop"].call_async.assert_called_once()
+        self.responses["GetRobotState"].robot_state = 3
+        self.assertFalse(self.robot.streaming())
+
     def test_center_checker_has_no_motion_clients(self):
         self.paths.clear()
         checker = driver.FollowDriver(self.node, read_only=True)
@@ -218,7 +229,7 @@ class TestFollowDriver(unittest.TestCase):
         self.assertEqual(self.node.create_publisher.call_args.args[1], "/dsr01/dsr_controller2/servol_stream")
         robot.stream(POS, 50., 250.)
         self.assertEqual(vars(publisher.publish.call_args.args[0]),
-                         dict(pos=POS, vel=[50., 5.], acc=[250., 20.], time=0.))
+                         dict(pos=POS, vel=[50., 5.], acc=[250., 20.], time=driver.NO_TIME))
         with self.assertRaises(ValueError):
             robot.stream([float("nan")]*6, 50., 250.)
         publisher.publish.assert_called_once()
