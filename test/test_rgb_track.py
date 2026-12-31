@@ -77,6 +77,16 @@ class RGBTrack(unittest.TestCase):
         self.assertIsNotNone(result["track_id"])
         return result
 
+    def test_optional_range_limit_skips_only_measured_background(self):
+        self.hold(depth_mm=1500)  # Unlimited by default.
+        self.tracker.reset()
+        self.tracker.max_range_m = 1.2
+        for _ in range(8):
+            self.assertEqual(self.frame(depth_mm=1500)["state"], "waiting_ball")
+        self.hold(depth_mm=960)
+        self.tracker.reset()
+        self.hold(depth_mm=0)  # Unknown depth is not evidence of the background.
+
     def test_person_and_wrist_required_before_apple_inference(self):
         for people, wrists in (([], []), ([PERSON], [])):
             self.models.people, self.models.wrists = people, wrists

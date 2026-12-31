@@ -205,13 +205,45 @@ class LiveTCP(unittest.TestCase):
         self.assertEqual(self.frame(dict(RELEASED, xyz=None))["status"], "outside_view")
         self.assertFalse(self.robot.moves)
 
+    def test_throws_up_to_ten_metres_per_second_stay_ready_at_60_hz(self):
+        """Depth noise on a 17 ms step must not look like a jump. It was 4 mm at 1.5 m in the recorded runs."""
+        self.c.throw_transition = True
+        noise = np.random.default_rng(1)
+        for speed in (3.3, 3.9, 6., 8., 10.)*8:
+            for pending in (0, 3):  # Immediate hand evidence, or three images late.
+                for i in range(6):
+                    state = self.frame(dict(HELD, xyz=[.32, 2.2, .55]), enable=i == 0, fit=dict(status="idle"))
+                self.assertEqual(state["status"], "holding")
+                t, left, late = 0., False, pending
+                while not left:
+                    t += 1/60
+                    y = 2.2-.5*speed/.16*min(t, .16)**2-speed*max(0., t-.16)
+                    sample = dict(HELD, xyz=[.32, y+noise.normal(0, .004), .55])
+                    if speed*(t-.16) > .25:  # The apple is clear of the hand.
+                        left = late == 0
+                        sample.update(dict(state="separated", at_hand=False) if left else
+                                      dict(at_hand=False, pose_checked=False, hand_pending=True))
+                        late -= 1
+                    self.now += 16_666_667-33_333_333  # frame() adds the 30 Hz interval.
+                    state = self.frame(sample, fit=dict(status="idle"))
+                    self.assertTrue(state["armed"], (speed, pending, round(t, 3), state["status"]))
+                self.assertEqual(state["status"], "released")
+                self.c.disarm()
+        # At 2 m the noise is 8 mm. One 4 mm step in between is still the start of a throw.
+        self.arm()
+        for y in (1.381, 1.377, 1.322, 1.244):
+            self.now += 16_666_667-33_333_333
+            state = self.frame(dict(HELD, xyz=[.32, y, .55]), fit=dict(status="idle"))
+        self.assertEqual(state["status"], "throwing")
+        self.assertFalse(self.robot.moves)
+
     def test_throw_must_remain_bounded_and_cannot_move_on_incomplete_depth(self):
         self.c.throw_transition = True
         gap = dict(HELD, xyz=None, in_view=None, apple=(0, 0, 20, 20, .9))
         for invalid in ([gap]*3, [gap, dict(RELEASED, xyz=[.32, 1.27, .55])],
                         [gap, dict(HELD, xyz=[.32, 1.24, .55]), RELEASED],
                         [dict(gap, track_id=8)], [dict(gap, apple=None)], [dict(gap, pose_checked=False)],
-                        [dict(HELD, xyz=[.32, 1.18, .55])], [dict(HELD, xyz=[.42, 1.36, .55])],
+                        [dict(HELD, xyz=[.32, .94, .55])], [dict(HELD, xyz=[.42, 1.36, .55])],
                         [dict(HELD, xyz=[.32, 1.27, .55]), dict(HELD, xyz=[.32, 1.30, .55])]):
             self.arm()
             self.frame(dict(HELD, xyz=[.32, 1.37, .55]))

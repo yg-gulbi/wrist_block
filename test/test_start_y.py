@@ -18,6 +18,14 @@ import start_y as start
 from check_workspace import read_table
 
 
+def pairs(hz, lost=()):
+    """Nothing is ready on every other call. Lost exposures leave a longer interval."""
+    for i in range(200):
+        if i not in lost:
+            yield None
+            yield round(1e18+i*1e9/hz), None, None, None
+
+
 class Startup(unittest.TestCase):
     def setUp(self):
         self.table, self.target = start.load_setup(ROOT / "config/start_y.yml")
@@ -48,6 +56,44 @@ class Startup(unittest.TestCase):
         self.assertEqual(legacy["observation"]["half_width_m"], .5)
         self.assertEqual(rgb["tcp_workspace"], vars(self.table))
         self.assertEqual(rgb["workspace"], legacy["workspace"])
+
+    @patch("builtins.print")
+    def test_slow_camera_stops_the_startup_check(self, _print):
+        message = Mock(encoding="16UC1", is_bigendian=False)
+        message.name = [f"joint_{i}" for i in range(1, 7)]
+        message.header.frame_id = "camera_depth_optical_frame"
+        ros = {name: Mock() for name in ("rclpy", "rclpy.qos", "rclpy.wait_for_message", "sensor_msgs",
+                                         "sensor_msgs.msg", "rgb_input")}
+        ros["rclpy.wait_for_message"].wait_for_message.return_value = True, message
+        take = ros["rgb_input"].Inputs.return_value.take
+        actual = dict(joint_reference=[0.]*6, T_tcp_depth=np.eye(4), T_base_depth=np.eye(4))
+        toward_y = np.array([[1., 0, 0, 0], [0, 0, 1, 0], [0, -1, 0, 0], [0, 0, 0, 1]])
+        with (patch.dict(sys.modules, ros), patch.object(start.prepare, "capture", return_value=()),
+              patch.object(start.prepare, "build", return_value=actual)):
+            take.side_effect = pairs(60)
+            self.assertIs(start.check_camera(Mock(), None, toward_y, rgb=True), actual)
+            take.side_effect = pairs(30)
+            with self.assertRaisesRegex(RuntimeError, "60 Hz is required"):
+                start.check_camera(Mock(), None, toward_y, rgb=True)
+        self.assertEqual(ros["rclpy"].create_node.return_value.destroy_node.call_count, 2)
+
+    @patch("builtins.print")
+    def test_camera_must_deliver_60_hz_pairs(self, _print):
+        def check(*args):
+            inputs, spin = Mock(), Mock()
+            inputs.take.side_effect = pairs(*args)
+            start.check_rate(inputs, spin)
+            self.assertEqual(spin.call_count, 31)
+
+        check(60)
+        check(59.9, range(3, 200, 4))
+        for hz in (6, 15, 30, 50):
+            with self.assertRaisesRegex(RuntimeError, f"{hz} Hz.*color_profile:=848x480x60.*depth_profile:=848x480x60"):
+                check(hz)
+        silent = Mock()
+        silent.take.side_effect = [None, RuntimeError("stale_joints")]
+        with self.assertRaisesRegex(RuntimeError, "stale_joints"):
+            start.check_rate(silent, Mock())
 
     @patch("builtins.print")
     def test_wrong_start_and_already_at_goal_never_move(self, _print):

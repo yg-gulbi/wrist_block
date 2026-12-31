@@ -65,7 +65,7 @@ class Arm:
 
     def frames(self, q):
         """Base, six joint frames and GripperDA_v1, all in base coordinates."""
-        rotations = Rotation.from_euler("z", q).as_matrix()
+        rotations = Rotation.from_euler("z", np.reshape(q, (-1, 1))).as_matrix()
         chain = [np.eye(4)]
         for origin, rotation in zip(self.origins, rotations):
             link = chain[-1] @ origin

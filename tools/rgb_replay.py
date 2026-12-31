@@ -14,8 +14,9 @@ import numpy as np
 
 from block_preview import BLOCK_FIELDS, BlockPreview
 from calibrate import numeric
+from contact_fit import ContactPredictor
 from prepare import RGB_OBSERVATION
-from rgb_flight import FlightPredictor, PreviewPredictor, TIMING_FIELDS
+from rgb_flight import FlightPredictor, PreviewPredictor, ReplayPredictor, TIMING_FIELDS
 from rgb_motion import MotionPreview, MOTION_FIELDS, motion_values
 from rgb_track import in_observation
 from tcp_preview import TCP_FIELDS, TCPPreview, tcp_geometry
@@ -34,6 +35,9 @@ def geometry(path):
     try:
         pose = {key: numeric(storage.getNode(key).mat(), (3, 1), key) for key in ("face", "normal")}
         pose["T_base_tcp"] = numeric(storage.getNode("T_base_tcp").mat(), (4, 4), "T_base_tcp")
+        node = storage.getNode("T_base_color")
+        if not node.empty():
+            pose["T_base_color"] = numeric(node.mat(), (4, 4), "T_base_color")
         for section, keys in (("object", "radius_m drag_per_s"),
                               ("observation", "near_m far_m half_width_m min_height_m max_height_m"),
                               ("tcp_workspace", "x_min_m x_max_m y_min_m y_max_m z_min_m"),
@@ -76,6 +80,36 @@ def measurement(row):
                 xyz=list(map(number, xyz)) if any(xyz) else None, in_view=flags[row["in_view"]])
 
 
+def recover_camera(data, camera):
+    """Pinhole intrinsics from the recorded pixel and XYZ of the same centres."""
+    rays, pixels = [], []
+    for row in csv.DictReader(StringIO(data.decode("utf-8-sig"))):
+        if row.get("x_m") and row.get("ball_u"):
+            x, y, z = (np.array([float(row[key]) for key in ("x_m", "y_m", "z_m")])-camera[:3, 3]) @ camera[:3, :3]
+            rays.append((x/z, y/z))
+            pixels.append((float(row["ball_u"]), float(row["ball_v"])))
+    if len(rays) < 50:
+        raise ValueError("Too few measured centres to recover the camera")
+    rays, pixels = np.array(rays), np.array(pixels)
+    (fx, cx), (fy, cy) = (np.polyfit(rays[:, i], pixels[:, i], 1) for i in (0, 1))
+    if np.percentile(np.abs(rays*(fx, fy)+(cx, cy)-pixels), 95) > 1.:
+        raise ValueError("The camera moved in this recording. --contact-fit needs a stationary one")
+    size = min(((1280, 720), (848, 480), (640, 480)), key=lambda s: abs(s[0]-2*cx))
+    return (fx, fy, cx, cy), size
+
+
+def exposure(row, camera):
+    """Tracked box and camera of one recorded exposure, as in the live observer."""
+    if camera is None:
+        k = tuple(number(row[f"camera_{key}"]) for key in ("fx", "fy", "cx", "cy"))
+        camera = k, (int(row["image_w"]), int(row["image_h"]))
+    box = None
+    if row["ball_u"]:
+        u, v, r = (number(row[key]) for key in ("ball_u", "ball_v", "ball_radius_px"))
+        box = (u-r, v-r, u+r, v+r)
+    return dict(apple=box, k=camera[0], image_size=camera[1])
+
+
 def arrival_budget(limits, origin, goal, left_ms):
     """Straight-line simulation from rest, including the recorded settling reserve."""
     delta = np.subtract(goal, origin)
@@ -95,7 +129,8 @@ def arrival_budget(limits, origin, goal, left_ms):
 
 
 def replay(run, out=None, *, current_view=False, release_cue=None, ready_xz_mm=None,
-           preview_pad_mm=None, standby_xz_mm=None, no_preview_pad=False, preview_tcp=None):
+           preview_pad_mm=None, standby_xz_mm=None, no_preview_pad=False, preview_tcp=None,
+           contact_fit=None):
     """Read a snapshot, ignoring a final uncommitted line from a running observer."""
     if out is not None and out.exists():
         raise FileExistsError(f"Choose a new output file. Already exists: {out}")
@@ -106,6 +141,11 @@ def replay(run, out=None, *, current_view=False, release_cue=None, ready_xz_mm=N
     if missing:
         raise ValueError("Expected an RGB decisions.csv. Missing " + ", ".join(sorted(missing)))
     legacy = "prediction_status" not in rows.fieldnames
+    # States of an asynchronous run already contain its late hand evidence.
+    late_hand = release_cue is None and "replayed" in rows.fieldnames
+    recorded_fit = "contact_views" in rows.fieldnames
+    if contact_fit is None:
+        contact_fit = recorded_fit and release_cue is None
     if release_cue is None:
         release_cue = "release_cue_used" in rows.fieldnames
     if preview_tcp is None:
@@ -114,7 +154,11 @@ def replay(run, out=None, *, current_view=False, release_cue=None, ready_xz_mm=N
         raise ValueError("--preview-tcp cannot be combined with --preview-pad-mm or --standby-xz-mm")
     # Keep the recorded camera geometry for the observation bounds in both modes.
     contact = tcp_geometry(pose) if preview_tcp else pose
-    predictor = PreviewPredictor(contact) if release_cue else FlightPredictor(contact)
+    if contact_fit:
+        predictor = ContactPredictor(contact)
+        camera = None if recorded_fit else recover_camera(data, pose["T_base_color"])
+    else:
+        predictor = (ReplayPredictor if late_hand else PreviewPredictor if release_cue else FlightPredictor)(contact)
     first_row = next(rows, None)
     if first_row is None:
         raise ValueError("No complete RGB observations yet")
@@ -148,6 +192,7 @@ def replay(run, out=None, *, current_view=False, release_cue=None, ready_xz_mm=N
     confirmations = []
     release_start = None
     reported = False
+    contact_id = None
     predictions = StringIO()
     writer = csv.writer(predictions)
     writer.writerow([*OUTPUT, *extra_fields])
@@ -198,7 +243,7 @@ def replay(run, out=None, *, current_view=False, release_cue=None, ready_xz_mm=N
             trace = None
         if result["state"] == "separated" and release_start is None:
             release_start = stamp
-            reported = False
+            reported = contact_fit and contact_id == track
         if track != active:
             active, start = track, stamp
             ballistic_start = None
@@ -209,7 +254,14 @@ def replay(run, out=None, *, current_view=False, release_cue=None, ready_xz_mm=N
                 tracked_xyz += 1
                 tracked_in_view += bool(result["in_view"])
         # The recorded age includes processing. Let the live predictor own the sample window.
+        if contact_fit:
+            result.update(exposure(row, camera))
         p = predictor.update(stamp, result, age)
+        if contact_fit and p["ballistic"]:
+            result.update(state="separated", at_hand=False)
+            if release_start is None:
+                release_start = stamp
+                reported = contact_id == track
         release_cues += p.get("release_cue_used", False)
         preview = motion.update(stamp, result, p, age)
         block = preview.get("tcp_preview", preview.get("block", {}))
@@ -231,7 +283,7 @@ def replay(run, out=None, *, current_view=False, release_cue=None, ready_xz_mm=N
         if p["status"] == "confirmed" and not reported and p["contact_s"] is not None:
             # Count the first confirmation per contiguous release. Neither the
             # hypothetical ready TCP nor this retrospective bound feeds the fit.
-            reported = True
+            reported, contact_id = True, track
             trace = [] if pad or preview_tcp else None
             goal = motion.tcp + (np.asarray(p["target"])-motion.face)
             left = p["time_left_ms"]
@@ -309,12 +361,16 @@ def main():
                         help="move the simulated TCP toward this X/Z during HELD in pad mode")
     parser.add_argument("--preview-tcp", action=argparse.BooleanOptionalAction,
                         help="simulate TCP X/Z only with fixed Y and orientation (default follows log format)")
+    parser.add_argument("--contact-fit", action=argparse.BooleanOptionalAction,
+                        help="estimate contact from free fall as in --observe --contact-fit "
+                             "(default follows log format)")
     args = parser.parse_args()
     try:
         s = replay(args.run, args.out, current_view=args.current_view,
                    release_cue=args.release_cue, ready_xz_mm=args.ready_xz_mm,
                    preview_pad_mm=args.preview_pad_mm, standby_xz_mm=args.standby_xz_mm,
-                   no_preview_pad=args.no_preview_pad, preview_tcp=args.preview_tcp)
+                   no_preview_pad=args.no_preview_pad, preview_tcp=args.preview_tcp,
+                   contact_fit=args.contact_fit)
     except (OSError, ValueError, csv.Error, cv2.error) as exc:
         parser.error(str(exc))
     if s["partial_tail"]:

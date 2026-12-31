@@ -34,7 +34,7 @@ class StartupSequence(unittest.TestCase):
         self.robot.move.side_effect = self.move
         self.arm = SimpleNamespace(lower=np.full(6, -np.pi), upper=np.full(6, np.pi),
                                    velocity=np.ones(6), fk=Mock(side_effect=self.model_fk))
-        self.observe = Mock(side_effect=lambda *_: self.events.append("observe") or 0)
+        self.observe = Mock(side_effect=lambda *_, **__: self.events.append("observe") or 0)
         self.models = object()
         self.enterContext(patch.dict(sys.modules, {
             "rclpy": self.ros, "dsr_msgs2": None, "ultralytics": None,

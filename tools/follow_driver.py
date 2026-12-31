@@ -33,7 +33,7 @@ ENDPOINTS = {
 
 
 class FollowDriver:
-    def __init__(self, node, *, read_only=False):
+    def __init__(self, node, *, read_only=False, stream=False):
         import dsr_msgs2.srv as srv
         from rclpy.executors import SingleThreadedExecutor
 
@@ -49,6 +49,16 @@ class FollowDriver:
         for key, (_, client) in self.clients.items():
             if not client.wait_for_service(timeout_sec=2.):
                 raise RuntimeError(f"Missing follow service {ENDPOINTS[key]}")
+        self.streamer = None
+        if stream:
+            from dsr_msgs2.msg import ServolStream
+            self.message = ServolStream
+            self.streamer = node.create_publisher(ServolStream, PREFIX+"servol_stream", 1)
+            deadline = monotonic()+2.
+            while self.streamer.get_subscription_count() == 0:
+                if monotonic() > deadline:
+                    raise RuntimeError("The robot driver does not listen to servol_stream")
+                sleep(.05)
         self.executor = SingleThreadedExecutor(context=node.context)
         self.executor.add_node(node)
 
@@ -147,6 +157,14 @@ class FollowDriver:
         self._call("MoveLine", pos=pose.tolist(), vel=[speed, 5.],
                    acc=[accel, 20.], time=0., radius=0., ref=0, mode=0,
                    blend_type=0, sync_type=1)
+
+    def stream(self, posx, speed_mm_s, accel_mm_s2):
+        """Replace the servol goal. No reply, and check_motion does not follow it: verify with measured joints."""
+        if self.streamer is None:
+            raise RuntimeError("Goal streaming not enabled")
+        pose = numeric(posx, (6,), "target TCP")
+        self.streamer.publish(self.message(pos=pose.tolist(), vel=[float(speed_mm_s), 5.],
+                                           acc=[float(accel_mm_s2), 20.], time=0.))
 
     def stop(self):
         """Issue one quick stop. Confirm idle, standby and two stable joint samples."""

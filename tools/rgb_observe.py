@@ -9,8 +9,10 @@ import cv2
 import numpy as np
 
 from block_preview import BLOCK_FIELDS, BlockPreview
+from contact_fit import CONTACT_FIELDS, ContactPredictor
+from rgb_async import AsyncAppleTracker
 from rgb_input import Inputs
-from rgb_flight import PreviewPredictor, MAX_AGE_MS, TIMING_FIELDS
+from rgb_flight import PreviewPredictor, ReplayPredictor, MAX_AGE_MS, TIMING_FIELDS
 from rgb_motion import MOTION_FIELDS, MotionPreview, motion_values
 from rgb_track import AppleTracker, center, diameter
 from rgb_view import draw
@@ -27,6 +29,8 @@ MEASUREMENT_FIELDS = ("stamp_s count state x_m y_m z_m processing_ms person_coun
           "target_x_m target_y_m target_z_m remaining_ms contact_s rms_m uncertainty_m "
           "vx_mps vy_mps vz_mps az_mps2").split()
 FIELDS = MEASUREMENT_FIELDS + list(TIMING_FIELDS + MOTION_FIELDS) + ["release_cue_used"]
+ASYNC_FIELDS = ("hand_age_ms", "replayed")
+MAX_CANDIDATE_M = 3.  # Beyond the 2.4 m observation area, before the background.
 SELECTION = {"captured": "Apple selected. Hold it still for confirmation.",
              "no_red": "No red apple at that point. Click its red centre.",
              "no_wrist": "Keep the apple by a visible wrist and click again."}
@@ -106,7 +110,7 @@ def percentiles(values):
 
 
 def observe(models, measured, out, headless=False, seconds=None, *,
-            preview_pad_mm=None, standby_xz_mm=None, preview_tcp=False):
+            preview_pad_mm=None, standby_xz_mm=None, preview_tcp=False, async_pose=False, contact_fit=False):
     """Run with an initialized rclpy context. Its owner handles shutdown."""
     pad = preview_pad_mm is not None
     if preview_tcp and (pad or standby_xz_mm is not None):
@@ -119,8 +123,11 @@ def observe(models, measured, out, headless=False, seconds=None, *,
     data = out / "data"
     data.mkdir(parents=True)
     search = BallSearch() if preview_tcp else None
-    tracker = AppleTracker(models, measured, search=search)
-    predictor = PreviewPredictor(tcp_geometry(measured) if preview_tcp else measured)
+    tracker = (AsyncAppleTracker if async_pose else AppleTracker)(models, measured, search=search)
+    if contact_fit:
+        tracker.max_range_m = MAX_CANDIDATE_M
+    predictor = (ContactPredictor if contact_fit else ReplayPredictor if async_pose else PreviewPredictor)(
+        tcp_geometry(measured) if preview_tcp else measured)
     if preview_tcp:
         preview, extra = TCPPreview(measured, predictor), (*TCP_FIELDS, "search_model")
     elif pad:
@@ -183,7 +190,8 @@ def observe(models, measured, out, headless=False, seconds=None, *,
         inputs = Inputs(node, measured["joint_reference"])
         with (data / "decisions.csv").open("x", newline="", buffering=1) as file:
             log = csv.writer(file)
-            log.writerow([*FIELDS, *extra])
+            log.writerow([*FIELDS, *extra, *(ASYNC_FIELDS if async_pose else ()),
+                          *(CONTACT_FIELDS if contact_fit else ())])
             while rclpy.ok():
                 rclpy.spin_once(node, timeout_sec=.02)
                 frame = inputs.take()
@@ -219,10 +227,15 @@ def observe(models, measured, out, headless=False, seconds=None, *,
                 result = tracker.update(seconds_since_first, bgr, depth, k)
                 # Time is in the ROS exposure clock. Never fit display or arrival timestamps.
                 stamp_s = stamp / 1_000_000_000
+                if contact_fit:
+                    result = dict(result, k=k, image_size=(bgr.shape[1], bgr.shape[0]))
                 age = (node.get_clock().now().nanoseconds - stamp) * 1e-6
                 fit = predictor.update(stamp_s, result, age)
                 age = round((node.get_clock().now().nanoseconds - stamp) * 1e-6, 3)
                 fit = predictor.finish(fit, stamp_s, age)
+                if contact_fit and fit["ballistic"]:
+                    # Free fall itself is evidence of the release. The wrist may arrive later.
+                    result.update(state="separated", at_hand=False)
                 if search is not None:
                     search.update(predictor, fit, seconds_since_first)
                 release_cues += fit.get("release_cue_used", False)
@@ -240,7 +253,10 @@ def observe(models, measured, out, headless=False, seconds=None, *,
                 if fit["ballistic"]:
                     result["state"] = "flight"
                 ms = (perf_counter() - start) * 1000
-                log.writerow(decision(stamp, result, ms, age, inputs.dropped))
+                log.writerow((*decision(stamp, result, ms, age, inputs.dropped),
+                              *((result.get("hand_age_ms"), fit.get("replayed", 0)) if async_pose else ()),
+                              *((fit.get("contact_views"), fit.get("contact_depths"), *k,
+                                 *result["image_size"]) if contact_fit else ())))
                 elapsed = seconds_since_first
                 processing.append(ms)
                 ages.append(age)
@@ -291,6 +307,8 @@ def observe(models, measured, out, headless=False, seconds=None, *,
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        if async_pose:
+            tracker.close()
         node.destroy_node()
         frames = len(ages)
         summary = dict(frames=frames, states=states, prediction_statuses=statuses,
@@ -303,6 +321,10 @@ def observe(models, measured, out, headless=False, seconds=None, *,
         if preview_tcp:
             summary.update(preview_tcp=True, early_frames=early_frames, tcp_refinements=tcp_refinements,
                            ballistic_search_frames=search.used)
+        if async_pose:
+            summary.update(async_pose=True, pose_ms=percentiles(tracker.pose_ms))
+        if contact_fit:
+            summary.update(contact_fit=True)
         (data / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
         print("RGB summary", json.dumps(summary), flush=True)
         if window_open:

@@ -3,8 +3,9 @@
 from io import StringIO
 import os
 import sys
+from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import test_start_sequence
 
@@ -66,15 +67,29 @@ class TestLiveTCPStart(unittest.TestCase):
         start.q = start.target.copy()
         verify_startup = start.live.side_effect
 
-        def live(*args, block, tcp_only, auto_arm_once):
+        def live(*args, block, tcp_only, auto_arm_once, async_pose):
             return verify_startup(*args, block=block)
 
         start.live.side_effect = live
         self.assertEqual(self.invoke("--move-from-home", "--auto-arm-once"), 42)
         start.live.assert_called_once()
-        self.assertEqual(start.live.call_args.kwargs, dict(block=True, tcp_only=True, auto_arm_once=True))
+        self.assertEqual(start.live.call_args.kwargs,
+                         dict(block=True, tcp_only=True, auto_arm_once=True, async_pose=True))
         start.robot.move.assert_not_called()
         start.observe.assert_not_called()
+
+    def test_separate_detection_can_be_turned_off_for_the_automatic_throw(self):
+        start = self.start
+        start.q = start.target.copy()
+        verify_startup = start.live.side_effect
+
+        def live(*args, block, tcp_only, auto_arm_once):
+            return verify_startup(*args, block=block)
+
+        start.live.side_effect = live
+        self.assertEqual(self.invoke("--move-from-home", "--auto-arm-once", "--no-async-pose"), 42)
+        self.assertEqual(start.live.call_args.kwargs, dict(block=True, tcp_only=True, auto_arm_once=True))
+        start.robot.move.assert_not_called()
 
     def test_auto_arm_once_requires_exclusive_live_tcp_mode_before_ros(self):
         for args in ((), ("--block-tcp",), ("--move-from-home",), ("--observe", "--preview-tcp"),
@@ -132,3 +147,54 @@ class TestLiveTCPStart(unittest.TestCase):
         self.start.robot.move.assert_not_called()
         self.telemetry.return_value.start.assert_called_once()
         self.assertEqual(self.start.events[-2:], ["close", "shutdown"])
+
+    def test_contact_tracking_options_reach_the_live_loop(self):
+        start = self.start
+        start.q = start.target.copy()
+        verify_startup = start.live.side_effect
+        start.live.side_effect = lambda *args, block, **kwargs: verify_startup(*args, block=block)
+        messages = {"dsr_msgs2.msg": SimpleNamespace(ServolStream=object())}
+        for option, limits in (((), (50., 250., 80.)),
+                               (("--track-limits", "200", "2000", "--track-delay-ms", "120"), (200., 2000., 120.))):
+            with self.subTest(option=option), patch.dict(sys.modules, messages):
+                start.events.clear()
+                start.ros.reset_mock()
+                self.assertEqual(self.invoke("--move-from-home", "--auto-arm-once", "--track-contact", *option), 42)
+                self.assertEqual(start.live.call_args.kwargs, dict(block=True, tcp_only=True, auto_arm_once=True,
+                                                                   async_pose=True, track_contact=limits))
+        start.robot.move.assert_not_called()
+
+    def test_missing_stream_message_prevents_the_turn(self):
+        with patch.dict(sys.modules, {"dsr_msgs2.msg": None}), \
+                patch.object(sys, "stderr", new_callable=StringIO), self.assertRaises(SystemExit):
+            self.invoke("--move-from-home", "--auto-arm-once", "--track-contact")
+        self.start.robot.move.assert_not_called()
+        self.start.live.assert_not_called()
+
+    def test_rehearsal_runs_without_the_apple_loop(self):
+        start = self.start
+        start.q = start.target.copy()
+        rehearse = Mock(return_value=0)
+        sys.modules["live_observe"].rehearse_live = rehearse
+        with patch.dict(sys.modules, {"dsr_msgs2.msg": SimpleNamespace(ServolStream=object())}):
+            self.assertEqual(start.invoke_cli("--move-from-home", "--rehearse-contact", "--track-limits", "100", "1000",
+                                              handeye=start.root / "handeye.npy"), 0)
+        self.assertEqual(rehearse.call_args.args[3], (100., 1000., 80.))
+        start.live.assert_not_called()
+        start.observe.assert_not_called()
+
+    def test_contact_tracking_rejects_other_modes_and_limits_before_ros(self):
+        base = ("--move-from-home", "--block-tcp", "--auto-arm-once")
+        for args in (("--track-contact",), ("--move-from-home", "--block-tcp", "--track-contact"),
+                     ("--observe", "--track-contact"), (*base, "--track-contact", "--no-async-pose"),
+                     (*base, "--track-limits", "50", "250"), (*base, "--track-contact", "--track-limits", "451", "250"),
+                     (*base, "--track-contact", "--track-limits", "50", "0"), (*base, "--track-delay-ms", "80"),
+                     (*base, "--track-contact", "--track-delay-ms", "201"), (*base, "--rehearse-contact"),
+                     (*base, "--track-contact", "--rehearse-contact"), ("--rehearse-contact",),
+                     ("--observe", "--rehearse-contact"), ("--move-from-home", "--rehearse-contact", "--follow-held")):
+            with self.subTest(args=args), patch.object(sys, "stderr", new_callable=StringIO):
+                with self.assertRaises(SystemExit) as error:
+                    self.start.invoke_cli(*args, handeye=self.start.root / "handeye.npy")
+                self.assertEqual(error.exception.code, 2)
+        self.start.ros.init.assert_not_called()
+        self.start.live.assert_not_called()

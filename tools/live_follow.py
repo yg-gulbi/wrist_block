@@ -15,7 +15,7 @@ from check_workspace import Limits
 from follow_driver import BLOCK_ACCEL_MM_S2, BLOCK_SPEED_MM_S
 from prepare import rotation_error
 from tcp_timing import block_profile
-from rgb_flight import ContactPlane, MAX_AGE_MS, MAX_DEPTH_GAP_S, MAX_FRAME_GAP_S
+from rgb_flight import ContactPlane, MAX_AGE_MS, MAX_DEPTH_GAP_S, MAX_FRAME_GAP_S, plausible_step
 
 
 STEP = .004
@@ -128,6 +128,7 @@ class LiveFollow(ContactPlane):
         self.tcp_decision_stage = self.tcp_decision_age_ms = self.tcp_dispatch_age_ms = None
         self.throw_start = None
         self.depth_gaps = self.throw_points = 0
+        self.pending_start = None
         self.tcp_only = tcp_only
         self.dispatch_count = 0
         self.block = block
@@ -209,7 +210,7 @@ class LiveFollow(ContactPlane):
         self.recheck_point = None
         self.tid = self.anchor = self.contact = self.release = self.last_hand = None
         self.samples.clear()
-        self.throw_start = None
+        self.throw_start = self.pending_start = None
         self.depth_gaps = self.throw_points = 0
         if reason not in ("too_late", "aligned", "outside_tcp"):
             self.need = self.left = None
@@ -407,14 +408,43 @@ class LiveFollow(ContactPlane):
     def _advancing(self, point, dt):
         # The ordinary held-step gate still rejects jumps from rest. Only a
         # sustained approach along the previous 3D direction can start a throw.
-        prev = self.samples[-1]-self.samples[-2]
+        prev = self.samples[-1]-self.samples[-3 if dt < .025 else -2]  # About 33 ms at 30 and 60 Hz.
         step = point-self.samples[-1]
         distance = np.linalg.norm(step)
         return (prev[1] < -.010 and step[1] < -.5*dt
-                and distance <= 4.*dt
+                and plausible_step(step, dt)  # Same bound as in flight, up to 12 m/s at any camera rate.
                 and step @ prev >= .75*distance*np.linalg.norm(prev))
 
+    def _await_hand(self, stamp, point):
+        """The wrist of a recent exposure is still being computed.
+
+        Keep the identity of a continuous track for at most 350 ms. This state never
+        authorizes a move. It ends with hand evidence, a separation or a stop.
+        """
+        if self.pending_start is None:
+            self.pending_start = stamp
+        dt = (stamp-self.last_hand)*1e-9
+        if (not self.throw_transition or self.release is not None or self.goal is not None
+                or stamp-self.pending_start > 350_000_000 or dt > MAX_DEPTH_GAP_S):
+            return self.disarm("lost")
+        if point.shape != (3,) or not np.isfinite(point).all():
+            self.depth_gaps += 1
+            return self.disarm("lost") if self.depth_gaps > 2 else self._state("depth_gap")
+        if self.samples and not plausible_step(point-self.samples[-1], dt):
+            return self.disarm("lost")
+        self.last_hand = stamp
+        self.throw_start = None
+        self.depth_gaps = self.throw_points = 0
+        if self.anchor is None:
+            # Arming still needs six consecutive exposures with hand evidence.
+            self.samples.clear()
+            self.recheck_point = None
+            return self._state("acquiring")
+        self.samples.append(point)
+        return self._state("throwing")
+
     def _held(self, stamp, point):
+        self.pending_start = None
         if self.release is not None:
             return self.disarm("cancelled")
         if (point-self.face) @ self.normal < .50:
@@ -523,7 +553,8 @@ class LiveFollow(ContactPlane):
                 or result.get("state") not in ("held", "separated", "flight")
                 or result.get("source") not in ("YOLO", "NanoTrack")):
             return self.disarm("lost")
-        if self.recheck_point is not None and (result["state"] != "held"
+        pending = self.armed and result.get("hand_pending") is True
+        if self.recheck_point is not None and not pending and (result["state"] != "held"
                 or result.get("at_hand") is not True or result.get("pose_checked") is not True):
             return self.disarm("lost")
         if self.throw_start is not None and self.release is None and stamp-self.throw_start > 350_000_000:
@@ -538,7 +569,8 @@ class LiveFollow(ContactPlane):
             self.throw_points = 0
             return self._state("depth_gap")
         point = np.asarray(result.get("xyz"), float)
-        if point.shape != (3,) or not np.isfinite(point).all() or not result.get("in_view"):
+        if ((point.shape != (3,) or not np.isfinite(point).all() or not result.get("in_view"))
+                and not (pending and result.get("xyz") is None and result.get("in_view") is not False)):
             return self.disarm("outside_view")
         if self.goal is not None and self.contact is None and result.get("at_hand") is not True:
             self._halt()
@@ -556,6 +588,8 @@ class LiveFollow(ContactPlane):
                 return self._delayed_held(stamp, result, interval, age,
                                           first=enable and not self.armed)
             return self.disarm("stale")
+        if pending:
+            return self._await_hand(stamp, point)
         if result["state"] == "held" and result.get("at_hand") is True and result.get("pose_checked"):
             if not self.armed:
                 self.enabled_at = stamp

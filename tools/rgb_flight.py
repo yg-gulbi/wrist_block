@@ -342,3 +342,37 @@ class PreviewPredictor(FlightPredictor):
                 self.samples.appendleft((stamp, point))
                 fit.update(samples=len(self.samples), release_cue_used=True)
         return fit
+
+
+class ReplayPredictor(FlightPredictor):
+    """Recover the exposures measured between the release and its late confirmation.
+
+    Hand evidence confirms a separation some frames after it happened. Keep the recent
+    measured centres of the held track and pass them, in order, through the unchanged
+    rules once the separation is confirmed. Nothing is estimated while the apple is held.
+    """
+    HISTORY_S = .350
+
+    def __init__(self, geometry):
+        super().__init__(geometry)
+        self.recent = deque()
+
+    def update(self, stamp_s, result, age_ms):
+        released = result["state"] in ("separated", "flight") and result.get("at_hand") is False
+        replayed = 0
+        if released and self.recent:
+            for stamp, past in self.recent:
+                if past["track_id"] == result["track_id"] and 0 < stamp_s-stamp <= self.HISTORY_S:
+                    super().update(stamp, past, 0.)
+                    replayed += 1
+            self.recent.clear()
+        elif not released and result["track_id"] is not None and isfinite(stamp_s):
+            self.recent.append((stamp_s, dict(state="separated", at_hand=False, track_id=result["track_id"],
+                                              source=result["source"], xyz=result.get("xyz"),
+                                              in_view=result.get("in_view"))))
+            while stamp_s-self.recent[0][0] > self.HISTORY_S:
+                self.recent.popleft()
+        fit = super().update(stamp_s, result, age_ms)
+        if replayed:
+            fit["replayed"] = replayed
+        return fit
